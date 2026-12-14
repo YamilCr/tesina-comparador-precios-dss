@@ -1,4 +1,13 @@
 .venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 .env
 .env.*
 !.env.example
@@ -22,3 +31,15 @@ backend/reports/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
+coverage/
+
+# Artefactos locales de pruebas de navegador
+.playwright-cli/
+playwright-report/
+test-results/
+
+docs/tesis-anterior
+output/
+
+backend/app/*.pyc
