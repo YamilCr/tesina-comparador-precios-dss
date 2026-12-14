@@ -421,13 +421,17 @@ type BasketValidateResponse = CollectionResponse<{
 
 Calcula ranking multicriterio para una canasta temporal.
 
+El modelo combina costo total de la canasta (`price`) y distancia. El ahorro
+monetario se devuelve como indicador, sin ponderación ni participación en
+desempates. Backend y frontend utilizan el contrato de dos pesos; las solicitudes
+con el campo antiguo `weights.saving` se rechazan.
+
 Body:
 
 ```ts
 type RankingWeightsRequest = {
   price: string
   distance: string
-  saving: string
 }
 
 type RankingRequest = {
@@ -444,15 +448,28 @@ Reglas:
 
 - Debe enviarse `city_id` o el par completo `origin_latitude` + `origin_longitude`.
 - Si se envían coordenadas, deben venir ambas.
-- `weights` por defecto: `{ price: "0.6", distance: "0.3", saving: "0.1" }`.
-- Los pesos no pueden ser negativos.
+- Si se omite `weights`, se utiliza `{ price: "0.70", distance: "0.30" }`.
+- Si se proporciona `weights`, deben enviarse `price` y `distance`; no se aceptan campos adicionales como `saving` (HTTP 422).
+- Los pesos deben ser finitos y no negativos.
 - Los pesos deben sumar exactamente `1`.
 - No repetir productos en `items`.
+- Las alternativas son cadenas representadas por su sucursal elegible más cercana. Los precios pueden incluir referencias de la misma cadena y sustituciones aceptadas; se conservan sus advertencias.
+- Las canastas incompletas se devuelven en `incomplete_branches` y no reciben puntaje.
+- `score` se canoniza a doce decimales con redondeo de mitades hacia arriba antes de ordenar y comparar empates.
+- `position` puede repetirse: puntajes iguales comparten puesto, por ejemplo `1, 1, 3`. Dentro de un empate se ordena por identificador de sucursal únicamente para presentación.
+- `saving` de cada resultado es el máximo costo de las alternativas completas menos su costo individual. No incluye traslado ni constituye un tercer peso.
 
-Recomendación frontend: convertir sliders porcentuales a strings decimales.
+La configuración 0,70/0,30 conserva la ponderación económica efectiva de la
+versión anterior 0,60/0,30/0,10. Es un valor inicial de migración, no una
+validación de preferencias de usuarios.
+
+El frontend convierte el peso porcentual canónico a dos strings decimales
+complementarios mediante `rankingWeightsFromPercentage`, sin redondear las
+preferencias antiguas válidas. Por ejemplo, `33.3` produce `price: "0.333"` y
+`distance: "0.667"`.
 
 ```ts
-const asWeight = (value: number) => (value / 100).toFixed(2)
+import { rankingWeightsFromPercentage } from '@/lib/rankingScore'
 
 const body = {
   city_id,
@@ -460,11 +477,7 @@ const body = {
     product_id: item.product.id,
     quantity: String(item.quantity),
   })),
-  weights: {
-    price: asWeight(priceWeight),
-    distance: asWeight(distanceWeight),
-    saving: asWeight(100 - priceWeight - distanceWeight),
-  },
+  weights: rankingWeightsFromPercentage(priceWeight),
 }
 ```
 
@@ -506,7 +519,6 @@ type RankingResponse = {
   weights: {
     price: string
     distance: string
-    saving: string
   }
   observed_at: string | null
   ranking: RankingResult[]
@@ -523,14 +535,25 @@ Ejemplo:
     { "product_id": "00000000-0000-0000-0000-000000000041", "quantity": "1" }
   ],
   "weights": {
-    "price": "0.60",
-    "distance": "0.30",
-    "saving": "0.10"
+    "price": "0.70",
+    "distance": "0.30"
   }
 }
 ```
 
 Nota frontend: la respuesta de ranking trae `city_id` en la sucursal, no `city_name`. Para mostrar ciudad, mapear con `/api/v1/locations/cities`.
+
+Los controles de costo y distancia son complementarios y suman 100. El estado
+persistido versión 2 conserva ciudad y canasta y guarda únicamente el peso de
+costo; la distancia se calcula como complemento. Para preferencias antiguas
+válidas, el nuevo peso de costo es `100 - distanciaAnterior`, sumando
+implícitamente el antiguo peso de ahorro al económico. La migración es
+idempotente y no redondea esos valores. Pesos inválidos vuelven a 70/30; un
+almacenamiento no disponible no impide el uso en memoria.
+
+La interfaz muestra el puntaje como puntos sobre 100, el ahorro como importe
+monetario y todas las alternativas con puesto 1 como recomendadas. Si varias
+comparten el primer puesto, se presentan como recomendación compartida.
 
 ## Ingestion / scraping admin
 
@@ -559,6 +582,8 @@ type ScrapingRunResponse = {
   items_scraped: number
   items_loaded: number
   error_message: string | null
+  mode: "search" | "full_catalog"
+  complete: boolean
 }
 
 type ScrapingScheduleResponse = {
@@ -566,6 +591,10 @@ type ScrapingScheduleResponse = {
   scraping_source_id: string
   name: string
   queries: string[]
+  mode: "search" | "full_catalog"
+  page_size: number
+  max_pages: number
+  max_products_per_run: number
   city: string
   interval_minutes: number
   retry_delay_minutes: number
@@ -583,7 +612,7 @@ type ScheduledRefreshExecutionResponse = {
   id: string
   schedule_id: string
   scraping_run_id: string | null
-  status: "running" | "succeeded" | "failed"
+  status: "running" | "succeeded" | "partial" | "failed"
   scheduled_for: string
   started_at: string
   finished_at: string | null
@@ -646,13 +675,27 @@ ScrapingSourceResponse
 
 ### Scheduler automatico
 
-`POST /api/v1/ingestion/schedules` crea un plan por fuente con `queries`, `city`,
+`POST /api/v1/ingestion/schedules` crea un plan por fuente y modo con `queries`, `city`,
 `interval_minutes`, `retry_delay_minutes`, `result_limit`, `timeout_seconds`,
 `next_run_at` opcional y `enabled`. `PATCH /api/v1/ingestion/schedules/{schedule_id}`
-acepta esos campos de forma parcial.
+acepta esos campos de forma parcial. `mode` es `search` por defecto y requiere de
+1 a 5 consultas. `full_catalog` exige `queries: []`, ciudad Comodoro Rivadavia,
+fuente Jumbo, Carrefour, Chango Más, Maxiconsumo, La Coope o La Anónima con sucursal y un intervalo mínimo de 360 minutos. Admite
+`page_size` (1–50), `max_pages` (1–1000) y `max_products_per_run` (1–100000).
+El timeout máximo es 7200 segundos; si no se indica, `full_catalog` usa 3600.
+La Coope requiere `scraper_key: "coope"`, base URL
+`https://api.lacoopeencasa.coop` y la sucursal Gregorio Mayo 638. El adaptador
+valida el local público 140 de Comodoro Rivadavia antes de leer el catálogo;
+cualquier cambio de local, repetición prematura o total incompleto produce una
+corrida parcial y nunca una inferencia de ausencia.
+La Anónima requiere `scraper_key: "la_anonima"`, base URL
+`https://www.laanonima.com.ar` y la sucursal de 13 de Diciembre 150. El adaptador
+valida el código postal 9000 y el identificador técnico 47, y recorre únicamente
+las nueve categorías raíz de supermercado; el catálogo de Electro queda fuera
+porque pertenece al identificador técnico 190.
 
 `GET /api/v1/ingestion/schedules` acepta `enabled_only`. La ejecucion manual se
-realiza con `POST /api/v1/ingestion/schedules/{schedule_id}/run-now` y devuelve
+realiza solo para `search` con `POST /api/v1/ingestion/schedules/{schedule_id}/run-now` y devuelve
 `ScheduledRefreshExecutionResponse`.
 
 `GET /api/v1/ingestion/schedule-executions` acepta `schedule_id` opcional y

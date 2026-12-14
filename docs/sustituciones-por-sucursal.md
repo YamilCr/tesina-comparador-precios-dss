@@ -68,7 +68,7 @@ Resultados completos agregan `basket_type: original | substituted` y `substituti
 
 Cada supermercado recibe su canasta efectiva en memoria. El total suma todas las lineas originales con sus cantidades, incluso si varias apuntan al mismo reemplazo. Se conserva el detalle separado para poder explicar cada cambio. Los faltantes no resueltos siguen excluyendo ese supermercado.
 
-Se mantiene el WSM y sus pesos. El ahorro se calcula respecto de la alternativa completa mas costosa de esa evaluacion; puede incluir canastas con sustituciones aceptadas y esto se informa en pantalla. Quitar las sustituciones restaura la evaluacion de la lista original.
+El WSM pondera solamente costo total y distancia, con valores iniciales 0,70/0,30. El ahorro se calcula respecto de la alternativa completa mas costosa de esa evaluacion y se conserva como importe informativo; no recibe peso ni participa en desempates. La evaluacion puede incluir canastas con sustituciones aceptadas y esto se informa en pantalla. Quitar las sustituciones restaura la evaluacion de la lista original. Las reglas de sustituciones y precios inferidos se conservan al cambiar la ecuacion.
 
 ## Estado de interfaz
 

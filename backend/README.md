@@ -86,6 +86,14 @@ pip install -e ".[dev]"
 uvicorn app.main:app --reload
 ```
 
+La imagen Docker y la instalacion base omiten el modelo vectorial pesado. Para
+habilitar busqueda semantica instala tambien el extra `vector` y configura
+`VECTOR_SEARCH_ENABLED=true`:
+
+```powershell
+pip install -e ".[dev,vector]"
+```
+
 La documentacion automatica de FastAPI queda en `http://127.0.0.1:8000/docs`.
 El health check esta en `GET /health`:
 
@@ -288,12 +296,22 @@ La base ya incluye tablas de auditoria para ingestion:
 - `scraping_run`: ejecucion de scraping, estado, contadores y errores.
 
 El piloto incluye adaptadores HTTP reales para los catalogos publicos de Carrefour,
-Chango Mas, Jumbo, La Coope en Casa y Maxiconsumo, mas un adaptador Playwright para
-La Anonima. La clave
+Chango Mas, Jumbo, La Coope en Casa, Maxiconsumo y La Anonima. La clave
 `scraper_key` queda asociada a la fuente configurada,
 por lo que el flujo no acepta un selector manual que pueda contradecirla. Cada
 adaptador resuelve consultas en paralelo, con un maximo de tres solicitudes HTTP
 simultaneas y reintentos acotados.
+
+Las mejoras de búsqueda y velocidad deduplican consultas, filtran antes del
+límite de salida y recuperan como máximo dos páginas de candidatos por consulta.
+Maxiconsumo admite además un único intento más amplio, manteniendo el filtro de
+la consulta original. Se reutilizan brevemente metadatos regionales y de
+navegación; los precios se consultan nuevamente en cada operación.
+El detalle y la evidencia están en [mejoras de scrapers](../docs/mejoras-scrapers.md).
+
+Jumbo confirma país, código postal, región y canal mediante la API pública de
+sesiones VTEX; utiliza ese canal en búsquedas y catálogo. No se fija el canal
+predeterminado del checkout, que puede estar inactivo en el catálogo público.
 
 La operacion de actualizacion guarda primero los datos extraidos en staging y luego
 ejecuta la validacion, normalizacion, deduplicacion y carga del historial de precios.
@@ -302,26 +320,12 @@ Al refrescar varias fuentes, la extraccion de red se ejecuta concurrentemente co
 consumidor procesa la persistencia ETL de a una fuente para conservar transacciones
 y auditoria consistentes. Una falla de fuente queda auditada y no cancela las demas.
 
-Para supermercados que dependan de JavaScript, la infraestructura incluye un pool
-acotado y reutilizable de paginas Playwright. La Anonima es la primera cadena real
-que utiliza esa infraestructura. El navegador se instala solo para esas fuentes:
-
-```bash
-uv sync --extra browser
-uv run playwright install chromium
-```
-
-La Anonima utiliza concretamente ese pool con `scraper_key=la_anonima`: abre hasta
-dos paginas reutilizables, ejecuta consultas en paralelo y extrae los atributos
-estructurados de cada tarjeta. Las cookies del piloto usan el identificador tecnico
-`47` del sitio y el codigo postal `9000`; ese valor no se presenta como numero
-publico de la sucursal. El adaptador rechaza otras ciudades hasta que tengan una
-configuracion de ubicacion verificada.
-
-En Windows, si el servidor ASGI fue iniciado con un event loop Selector (por
-ejemplo, bajo ciertos modos de recarga), el adaptador ejecuta Playwright en un
-hilo dedicado con loop Proactor. De esta forma el driver puede crear sus
-subprocesos sin cambiar el modelo concurrente del resto del backend.
+La Anonima usa HTML renderizado por el servidor con `scraper_key=la_anonima`.
+Las cookies del piloto usan el identificador tecnico `47` y el codigo postal
+`9000`. Antes de una corrida completa se consulta la API publica de sucursales y
+se confirma que ese identificador corresponde a 13 de Diciembre 150, Comodoro
+Rivadavia. El adaptador recorre solo las nueve categorias raiz de supermercado;
+Electro queda excluido porque usa la sucursal tecnica `190` y otro alcance comercial.
 
 Antes de pasar a staging, el piloto de La Coope exige que todos los terminos
 significativos de la consulta aparezcan en el nombre o la marca. Esto evita que
@@ -574,15 +578,16 @@ permite una corrida abierta por fuente; estas operaciones no ejecutan scraping.
 
 ## Actualizacion automatica
 
-La migracion `0009` agrega un plan persistente por fuente y un historial de
-ejecuciones programadas. FastAPI inicia un worker asincrono que consulta planes
-vencidos, los reclama mediante un lease en base de datos y ejecuta el mismo flujo
-auditado de scraping y ETL usado por la API manual. No se crean planes activos en
-el seed: su frecuencia y consultas deben definirse de forma explicita.
+Las migraciones `0009` y `0011` agregan planes persistentes e historial. Una
+fuente puede tener un plan `search` y otro `full_catalog`; los reclamos por fuente
+son excluyentes. El worker renueva el lease mientras trabaja. FastAPI no inicia
+el scheduler por defecto: se ejecuta por separado con
+`python -m app.modules.ingestion.interfaces.cli.run_scheduler`.
+No se crean planes activos en el seed.
 
 Variables operativas disponibles en `.env`:
 
-- `INGESTION_SCHEDULER_ENABLED`: inicia o no el worker con FastAPI.
+- `INGESTION_SCHEDULER_ENABLED`: compatibilidad local; mantener `false` al usar el worker separado.
 - `INGESTION_SCHEDULER_POLL_SECONDS`: frecuencia de consulta de planes vencidos.
 - `INGESTION_SCHEDULER_BATCH_SIZE`: maximo de planes reclamados por ciclo.
 - `INGESTION_SCHEDULER_MAX_CONCURRENCY`: trabajos externos simultaneos.
@@ -622,6 +627,123 @@ Invoke-RestMethod `
 
 Invoke-RestMethod `
   "http://127.0.0.1:8000/api/v1/ingestion/runs?source_id=<UUID_FUENTE>"
+```
+
+Para un plan de catálogo completo de Jumbo, Carrefour, Chango Más, Maxiconsumo, La Coope o La Anónima en
+Comodoro Rivadavia, usar una fuente `scraper_key=jumbo`, `scraper_key=carrefour`,
+`scraper_key=changomas`, `scraper_key=maxiconsumo`, `scraper_key=coope` o
+`scraper_key=la_anonima` con sucursal
+destino configurada:
+
+```json
+{
+  "source_id": "<UUID_DE_FUENTE>",
+  "name": "Catálogo diario",
+  "mode": "full_catalog",
+  "queries": [],
+  "city": "Comodoro Rivadavia",
+  "interval_minutes": 1440,
+  "page_size": 50,
+  "max_pages": 100,
+  "max_products_per_run": 5000,
+  "timeout_seconds": 3600,
+  "enabled": true
+}
+```
+
+Se envía a `POST /api/v1/ingestion/schedules`. `next_run_at` permite programar
+la primera ejecución inmediatamente; `run-now` sigue reservado para planes
+`search`. Una corrida limitada por páginas o productos queda `partial`: los
+lotes ya cargados permanecen, pero no se infieren ausencias. Una corrida completa
+actualiza `publication_availability` y las consultas de precios vigentes omiten
+publicaciones confirmadas como no disponibles. El historial de precios se conserva.
+El contexto regional se confirma mediante el código postal 9000. Carrefour y Chango Más
+no usan el fallback de ubicación para catálogo completo: si la sesión no
+confirma el destino, la corrida falla sin inferir ausencias. El stock físico
+de la sucursal no queda confirmado por la API pública.
+En los tres adaptadores VTEX, el catálogo completo queda limitado a categorías
+de consumo reconocidas por nombre (alimentos, bebidas, limpieza, higiene y
+mascotas). Muebles y Electro quedan fuera de ese recorrido; «completo» se refiere
+a ese alcance, no a todas las publicaciones de la tienda.
+Maxiconsumo usa su catálogo HTML de la sucursal Comodoro Rivadavia; como el sitio
+no respeta tamaños arbitrarios de página, `page_size` limita cada lote de staging
+pero `max_pages` cuenta las páginas reales del sitio. Sus precios mantienen la
+base mayorista `unit_price_closed_case`. El plan exige la URL de storefront
+`https://www.maxiconsumo.com/sucursal_comodoro_rivadavia` para no mezclar sucursales.
+La Coope usa su API pública con el contexto verificado de retiro del local 140,
+Comodoro Rivadavia - KM3, en Gregorio Mayo 638. El scraper recorre las categorías
+de nivel superior y reproduce su paginación interna de 64 artículos. Si el local
+deja de estar publicado, una página se repite o no se alcanza el total anunciado,
+la corrida queda parcial y no confirma ausencias. La fuente debe usar
+`https://api.lacoopeencasa.coop` y estar asociada a la sucursal Gregorio Mayo.
+La Anónima usa `https://www.laanonima.com.ar`, valida el código postal 9000 y
+la sucursal técnica 47, asociada a 13 de Diciembre 150. Cada categoría raíz se
+procesa como una página independiente; `page_size` sigue limitando los lotes de
+staging. Si cambia la navegación verificada o una categoría contiene tarjetas
+inválidas, la corrida no se considera completa.
+
+`docker compose up --build` levanta PostgreSQL, aplica migraciones una sola vez y
+ejecuta API y scheduler-worker en procesos separados. Los seis adaptadores del
+piloto soportan búsqueda puntual y catálogo completo.
+
+### Prueba controlada de catálogo completo
+
+Con Docker Desktop iniciado, desde la raíz del repositorio:
+
+```powershell
+docker compose up -d --build
+docker compose exec api python scripts/seed_initial_data.py
+Invoke-RestMethod http://127.0.0.1:8000/health
+```
+
+El siguiente ejemplo prueba Chango Más. Cambia `changomas` por `jumbo`,
+`carrefour`, `maxiconsumo`, `coope` o `la_anonima` para probar las otras fuentes. El límite de dos productos deja la
+corrida `partial` y no permite inferir ausencias:
+
+```powershell
+$api = "http://127.0.0.1:8000/api/v1/ingestion"
+$key = "changomas"
+$source = (Invoke-RestMethod "$api/sources").items |
+  Where-Object { $_.scraper_key -eq $key -and $_.active -and $_.branch_id } |
+  Select-Object -First 1
+if (-not $source) { throw "No hay una fuente activa con sucursal para $key" }
+
+$body = @{
+  source_id = $source.id
+  name = "Prueba corta $key"
+  mode = "full_catalog"
+  queries = @()
+  city = "Comodoro Rivadavia"
+  interval_minutes = 1440
+  page_size = 2
+  max_pages = 20
+  max_products_per_run = 2
+  timeout_seconds = 120
+  next_run_at = (Get-Date).ToUniversalTime().ToString("o")
+  enabled = $true
+} | ConvertTo-Json
+
+$plan = Invoke-RestMethod -Method Post -ContentType "application/json" `
+  -Body $body "$api/schedules"
+$plan.id
+```
+
+Espera unos segundos (el worker consulta cada 30 segundos por defecto) y revisa
+el resultado. Si ya existe un plan `full_catalog` para esa fuente, actualízalo
+con `PATCH /api/v1/ingestion/schedules/{id}` en vez de crear otro:
+
+```powershell
+(Invoke-RestMethod "$api/schedule-executions?schedule_id=$($plan.id)").items |
+  Select-Object -First 1
+(Invoke-RestMethod "$api/runs?source_id=$($source.id)").items |
+  Select-Object -First 1
+```
+
+Cuando termines, desactiva el plan para que no se repita al día siguiente:
+
+```powershell
+Invoke-RestMethod -Method Patch -ContentType "application/json" `
+  -Body '{"enabled":false}' "$api/schedules/$($plan.id)"
 ```
 
 Una falla queda registrada y no cancela otros planes del lote. El siguiente
@@ -670,13 +792,28 @@ resultados y amenazas de validez estan en
 
 ## Pruebas
 
-La suite incluye pruebas unitarias de dominio/modelo DSS y pruebas de integracion
-HTTP livianas con un Unit of Work falso en memoria.
+La suite incluye pruebas unitarias y pruebas de integracion HTTP con repositorios
+SQLAlchemy reales. Sin `TEST_DATABASE_URL`, las integraciones usan una base SQLite
+temporal por prueba, aunque `DATABASE_URL` de la aplicacion apunte a PostgreSQL.
 
 ```bash
 uv run --extra dev pytest -q
 uv run python -m compileall -q app scripts
 ```
+
+Para ejecutar esas integraciones en PostgreSQL, crea primero una base **separada**
+que termine en `_test` o `-test` y configura `TEST_DATABASE_URL` en `backend/.env`:
+
+```dotenv
+TEST_DATABASE_URL=postgresql+asyncpg://dss_user:dss_password@localhost:5432/price_dss_test
+```
+
+Despues ejecuta `uv run --extra dev pytest app/tests/integration -q` desde
+`backend/`. La fixture verifica que no sea la base principal, crea un esquema
+unico por prueba y lo elimina al terminar. No usa ni borra tablas de `public`.
+La base de prueba debe existir, estar accesible y permitir crear esquemas.
+Para volver a SQLite en una terminal PowerShell sin editar `.env`, usa
+`$env:TEST_DATABASE_URL = ''` antes de correr pytest.
 
 ## Validacion local con SQLite
 
@@ -692,10 +829,10 @@ uv run python scripts/smoke_api_v1.py
 El smoke test valida health check, catalogo, ubicaciones, supermercados,
 sucursales, precios vigentes, canasta temporal y ranking DSS contra datos reales.
 
-## PostgreSQL opcional
+## PostgreSQL para API y worker
 
-El proyecto conserva compatibilidad con PostgreSQL para etapas posteriores. Desde
-la raiz del repositorio se puede levantar el servicio:
+PostgreSQL es la base de datos del despliegue con API y worker. Desde la raíz
+del repositorio se puede levantar solo la base para desarrollo local:
 
 ```bash
 docker compose up -d postgres

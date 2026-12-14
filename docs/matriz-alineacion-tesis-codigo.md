@@ -2,6 +2,10 @@
 
 Fecha de revisión: 26 de agosto de 2026.
 
+Actualización del modelo de decisión: 3 de noviembre de 2026. Los estados de
+pruebas y mediciones del relevamiento inicial se conservan como históricos;
+la actualización de pesos requiere sus propios resultados reproducibles.
+
 Esta matriz acompaña a `capitulo-desarrollo-secciones-alineadas.tex`. El archivo
 LaTeX contiene los reemplazos listos para incorporar al capítulo; esta guía deja
 trazabilidad de por qué se modificó cada afirmación.
@@ -23,6 +27,11 @@ trazabilidad de por qué se modificó cada afirmación.
 | Coordenadas | No existía trazabilidad de verificación | La migración `0008` registra estado, fuente y fecha; el ranking excluye puntos no verificados | Se agregó la regla de elegibilidad geográfica y su auditoría |
 | Actualización | Se afirmaba actualización automática | Scheduler persistente configurable, leases, historial y reintentos sobre el flujo ETL real | La afirmación queda respaldada por la migración `0009`, API y worker FastAPI |
 | Validación experimental | No existía evidencia integral reproducible | Benchmark de cuatro cadenas, cobertura por cadena, ground truth de matching y barrido completo de pesos | Se agregaron datasets, scripts, CSV, resumen JSON e informe metodológico |
+| Criterios del ranking | Precio, distancia y ahorro ponderados | El ahorro frente al costo máximo es una transformación del costo | El WSM utiliza solo costo y distancia; el ahorro permanece como importe de salida |
+| Ponderación inicial | 0,60/0,30/0,10 | La ponderación económica efectiva anterior era 0,70 | Se migra a 0,70/0,30 para conservar comportamiento; no se afirma validación de preferencias |
+| Alternativas y canastas | Cada sucursal y la misma canasta sin matices | Una alternativa por cadena, sucursal próxima, precios inferidos y sustituciones aceptadas | Se distinguen canasta original, adaptada y cobertura calculable sin afirmar stock físico |
+| Empates | Posiciones consecutivas aunque el puntaje coincidiera | Puntaje canónico a doce decimales y posiciones compartidas | Se informa 1,1,3 y se destacan todas las primeras alternativas; el orden visual por identificador no es preferencia |
+| Sensibilidad vigente | 231 tripletas tratadas como criterios independientes | Esas tripletas repetían 21 pares efectivos con distinta frecuencia | Se usa un barrido de pares complementarios y escenario por cadena; se conservan históricos separados |
 | Alcance | Sistema presentado como solución terminada | Demo integrada para una ciudad y fuentes piloto | Se agregó una subsección explícita de alcance y limitaciones |
 
 ## Evidencia del repositorio
@@ -36,12 +45,16 @@ trazabilidad de por qué se modificó cada afirmación.
 - Benchmark real en
   `backend/reports/tesis_benchmark_4_cadenas_20260826.csv` y detalle por fuente.
 - Paquete de validación en `backend/reports/experimental_validation_20260826/`.
+- Sensibilidad vigente de dos criterios en
+  `backend/reports/experimental_validation_wsm_v2_20261103/`: 21 pares, tres
+  cadenas, siete escenarios por cadena y estabilidad del conjunto base de
+  33,333 %. Es un escenario controlado, no una validación de preferencias.
 - Política de calidad en `price_quality_policy.py`.
 - Ranking DSS en `decision/application/use_cases/generate_ranking.py`.
 - Frontend integrado en `frontend/src/views/CompareView.vue`.
 - Mapa de ranking en `frontend/src/components/RankingMap.vue`.
 
-## Estado verificado
+## Estado verificado en el relevamiento del 26 de agosto de 2026
 
 - 87 pruebas del backend aprobadas.
 - 2 pruebas del frontend aprobadas.

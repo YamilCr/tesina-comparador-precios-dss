@@ -105,10 +105,15 @@ Solicitud manual / plan del scheduler / script
 ```
 
 Las seis fuentes actuales son Carrefour, Chango Mas, Jumbo, La Coope,
-La Anonima y Maxiconsumo. Cinco adaptadores utilizan aiohttp para datos
-HTTP/JSON/HTML; La Anonima usa Playwright. Los extractores difieren por
+La Anonima y Maxiconsumo. Los seis adaptadores utilizan aiohttp para datos
+HTTP/JSON/HTML; La Anonima procesa HTML renderizado por el servidor. Los extractores difieren por
 estructura de catalogo y contexto regional. No son integraciones internas
 con inventarios fisicos de supermercados.
+
+La búsqueda filtra candidatos antes de aplicar el límite y acota la paginación.
+Las sesiones regionales y la navegación se reutilizan brevemente en memoria;
+los precios siempre se solicitan a la fuente. El alcance, las pruebas y las
+mediciones están en [mejoras de scrapers](../mejoras-scrapers.md).
 
 El refresco concurrente usa TaskGroup y Semaphore para limitar I/O, y una
 Queue para entregar resultados a carga serializada dentro de esa ejecucion.
@@ -178,25 +183,36 @@ Canasta + cantidades + coordenadas + pesos
     -> precios validos segun disponibilidad, vigencia y anomalias
     -> precio propio de sucursal; si falta, referencia de la misma cadena
     -> excluir alternativas que siguen sin completar la canasta
-    -> costo total + distancia Haversine + ahorro frente al costo maximo
-    -> normalizacion min-max -> suma ponderada -> ranking
+    -> costo total + distancia Haversine
+    -> normalizacion min-max inversa -> suma ponderada de dos criterios
+    -> puntaje a 12 decimales (mitades hacia arriba) -> ranking con empates
+    -> ahorro informativo frente al costo maximo de alternativas completas
     -> frontend: resultados, desglose y mapa
 ```
 
-Las alternativas operativas son sucursales activas con coordenadas verificadas,
-no solamente marcas comerciales de supermercados. Haversine expresa distancia
-geografica aproximada, no recorrido vial ni tiempo de viaje.
+Cada cadena se representa por su sucursal activa elegible mas cercana, con
+coordenadas verificadas. Haversine expresa distancia geografica aproximada,
+no recorrido vial ni tiempo de viaje. Las canastas originales y las adaptadas
+con sustituciones aceptadas conservan su identificacion y advertencias.
 
 La referencia por cadena solo completa precios ausentes para el ranking;
 no genera filas ficticias por sucursal ni confirma stock fisico. Un precio
 valido propio tiene prioridad. El detalle de precios consultado por el modal
 no debe interpretarse como un registro de todas esas inferencias.
 
-El WSM combina precio, distancia y ahorro con pesos configurables. En la
-definicion actual, ahorro = costo maximo - costo individual; tras normalizar,
-precio y ahorro son redundantes. Con pesos iniciales 0.6/0.3/0.1, el efecto
-equivale a peso economico 0.7 y distancia 0.3. Esta observacion describe el
-modelo existente; no se cambio como parte de esta documentacion.
+El WSM combina costo de la canasta (`price`) y distancia con pesos configurables
+que suman uno. Los valores iniciales 0.70/0.30 conservan el efecto de los antiguos
+0.60/0.30/0.10, pues ahorro = costo maximo - costo individual y su normalizacion
+era redundante con la del costo. Estos valores de migracion no constituyen una
+validacion de preferencias. El importe de ahorro se conserva como salida y no
+interviene en la puntuacion ni en los desempates.
+
+Los puntajes iguales comparten posicion (1, 1, 3); el identificador de sucursal
+solo establece un orden visual estable dentro del empate. Todos los primeros
+puestos se destacan en tarjetas y mapa. El frontend utiliza dos controles
+complementarios y muestra el puntaje en puntos sobre 100, separado del ahorro
+monetario. Las preferencias guardadas migran al estado version 2 sumando el
+antiguo peso de ahorro al de costo, sin perder ciudad ni canasta validas.
 
 ## 8. Datos y despliegue local
 
