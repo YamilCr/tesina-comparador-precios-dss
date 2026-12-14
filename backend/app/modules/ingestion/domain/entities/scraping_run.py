@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 
-VALID_SCRAPING_RUN_STATUSES = frozenset({"pending", "running", "succeeded", "failed"})
+VALID_SCRAPING_RUN_STATUSES = frozenset({"pending", "running", "succeeded", "partial", "failed"})
 
 
 @dataclass
@@ -20,6 +20,8 @@ class ScrapingRun:
     items_scraped: int = 0
     items_loaded: int = 0
     error_message: str | None = None
+    mode: str = "search"
+    complete: bool = False
 
     def __post_init__(self) -> None:
         """Valida estado, contadores y orden temporal."""
@@ -71,10 +73,18 @@ class ScrapingRun:
         self.finished_at = finished_at
         self.error_message = error_message.strip()
 
+    def mark_partial(self, finished_at: datetime, reason: str) -> None:
+        if self.status != "running":
+            raise ValueError("Only running scraping runs can be partial.")
+        self.status = "partial"
+        self.finished_at = finished_at
+        self.complete = False
+        self.error_message = reason[:2000]
+
     def record_loaded_items(self, items_loaded: int) -> None:
         """Updates the ETL outcome after a successful extraction has been processed."""
-        if self.status != "succeeded":
-            raise ValueError("Only succeeded scraping runs can record loaded items.")
+        if self.status not in {"running", "succeeded"}:
+            raise ValueError("Only running or succeeded scraping runs can record loaded items.")
         if items_loaded < 0 or items_loaded > self.items_scraped:
             raise ValueError("Loaded item count must be between zero and scraped item count.")
         self.items_loaded = items_loaded

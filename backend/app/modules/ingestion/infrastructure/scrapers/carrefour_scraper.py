@@ -3,14 +3,19 @@
 import asyncio
 import logging
 from decimal import Decimal, InvalidOperation
-from typing import Any
-from urllib.parse import quote, urljoin
+from typing import Any, AsyncIterator
+from urllib.parse import urlencode, urljoin
 
 import aiohttp
 
 from app.modules.ingestion.domain.ports import ScraperPort
 
-from .query_relevance import matches_query
+from .http_metrics import make_trace
+
+from .query_relevance import clean_queries
+from .metadata_cache import cached_metadata, invalidate_metadata
+from .search_support import search_vtex
+from .vtex_catalog import leaf_category_paths
 from .vtex_region import (
     VtexRegionContext,
     VtexRegionContextError,
@@ -38,9 +43,10 @@ class CarrefourScraper(ScraperPort):
         timeout_seconds: int = 12,
         max_retries: int = 3,
         allow_unverified_location_fallback: bool = True,
+        allow_empty_queries: bool = False,
     ) -> None:
-        cleaned_queries = [query.strip() for query in queries if query.strip()]
-        if not cleaned_queries:
+        cleaned_queries = clean_queries(queries)
+        if not cleaned_queries and not allow_empty_queries:
             raise ValueError("At least one product query is required.")
         if not city.strip():
             raise ValueError("City cannot be empty.")
@@ -50,12 +56,15 @@ class CarrefourScraper(ScraperPort):
             raise ValueError("Max retries must be at least 1.")
 
         self._queries = cleaned_queries
+        self.metrics: dict = {}
         self._city = city.strip()
         self._base_url = base_url.rstrip("/")
         self._result_limit = result_limit
         self._timeout_seconds = timeout_seconds
         self._max_retries = max_retries
         self._allow_unverified_location_fallback = allow_unverified_location_fallback
+        self.catalog_complete = False
+        self.catalog_stop_reason: str | None = None
 
     async def scrape(self) -> list[dict]:
         """Fetches concurrent query results and deduplicates by Carrefour product id."""
@@ -66,6 +75,7 @@ class CarrefourScraper(ScraperPort):
             "User-Agent": "dss-price-comparator-pilot/0.1 (+educational-demo)",
         }
         async with aiohttp.ClientSession(
+            trace_configs=[make_trace(self.metrics)],
             connector=connector,
             timeout=timeout,
             headers=headers,
@@ -75,6 +85,84 @@ class CarrefourScraper(ScraperPort):
 
         unique_results = {item["external_id"]: item for item in results}
         return list(unique_results.values())
+
+    async def scan_catalog(
+        self, *, page_size: int, max_pages: int, max_products_per_run: int,
+    ) -> AsyncIterator[list[dict]]:
+        """Streams all leaf-category pages for a confirmed delivery location."""
+        self.catalog_complete = False
+        self.catalog_stop_reason = None
+        headers = {"Accept": "application/json", "User-Agent": "dss-price-comparator-pilot/0.1 (+educational-demo)"}
+        seen: set[str] = set()
+        pages = 0
+        unparsed = False
+        async with aiohttp.ClientSession(trace_configs=[make_trace(self.metrics)], timeout=aiohttp.ClientTimeout(total=self._timeout_seconds), headers=headers) as session:
+            context = await resolve_vtex_region_context(
+                session, base_url=self._base_url,
+                target=get_carrefour_location_target(self._city), source_name="Carrefour",
+            )
+            tree = await cached_metadata(
+                ("category-tree", self._base_url),
+                lambda: self._get_json_with_retry(
+                    session, f"{self._base_url}/api/catalog_system/pub/category/tree/10",
+                    context="Carrefour category tree",
+                ), ttl=900,
+            )
+            paths = leaf_category_paths(tree, consumption_only=True)
+            if not paths:
+                raise RuntimeError("Carrefour category tree has no leaf categories.")
+            for path in paths:
+                offset = 0
+                while True:
+                    if pages >= max_pages:
+                        self.catalog_stop_reason = "max_pages reached"
+                        return
+                    if len(seen) >= max_products_per_run:
+                        self.catalog_stop_reason = "max_products_per_run reached"
+                        return
+                    params = urlencode({
+                        "fq": f"C:/{'/'.join(path)}/", "_from": offset,
+                        "_to": offset + page_size - 1, "sc": context.sales_channel,
+                    })
+                    data = await self._get_json_with_retry(
+                        session, f"{self._base_url}/api/catalog_system/pub/products/search?{params}",
+                        context=f"Carrefour category {'/'.join(path)} offset={offset}",
+                    )
+                    pages += 1
+                    if not isinstance(data, list):
+                        raise RuntimeError("Carrefour returned an invalid catalog page.")
+                    batch: list[dict] = []
+                    for item in data:
+                        sku_items = item.get("items") if isinstance(item, dict) else None
+                        if not isinstance(sku_items, list) or not sku_items:
+                            unparsed = True
+                            continue
+                        for sku_index in range(len(sku_items)):
+                            product = normalize_carrefour_catalog_product(
+                                item, sku_index=sku_index, city=self._city, base_url=self._base_url,
+                            )
+                            if product is None:
+                                unparsed = True
+                                continue
+                            if product["external_id"] in seen:
+                                continue
+                            seen.add(product["external_id"])
+                            batch.append(product)
+                            if len(seen) >= max_products_per_run:
+                                break
+                        if len(seen) >= max_products_per_run:
+                            break
+                    if batch:
+                        yield batch
+                    if len(seen) >= max_products_per_run:
+                        self.catalog_stop_reason = "max_products_per_run reached"
+                        return
+                    if len(data) < page_size:
+                        break
+                    offset += page_size
+        self.catalog_complete = not unparsed
+        if unparsed:
+            self.catalog_stop_reason = "Some catalog products could not be parsed."
 
     async def _search_queries_concurrently(
         self,
@@ -93,54 +181,31 @@ class CarrefourScraper(ScraperPort):
             return_exceptions=True,
         )
         results: list[dict] = []
+        errors: list[Exception] = []
         for query, outcome in zip(self._queries, outcomes, strict=True):
             if isinstance(outcome, Exception):
                 logger.warning("Carrefour query %r failed without aborting the source.", query)
+                errors.append(outcome)
                 continue
             results.extend(outcome)
+        if errors and len(errors) == len(outcomes):
+            raise RuntimeError("All Carrefour queries failed.") from errors[0]
         return results
 
     async def search_product(
-        self,
-        session: aiohttp.ClientSession,
-        query: str,
-        *,
-        context: VtexRegionContext | None = None,
+        self, session: aiohttp.ClientSession, query: str,
+        *, context: VtexRegionContext | None = None,
     ) -> list[dict]:
-        """Queries Carrefour's public VTEX catalog endpoint for one phrase."""
-        encoded_query = quote(query, safe="")
-        query_parameters = f"ft={encoded_query}&_from=0&_to={self._result_limit - 1}"
-        if context is not None:
-            query_parameters = f"{query_parameters}&sc={quote(context.sales_channel, safe='')}"
-        url = (
-            f"{self._base_url}/api/catalog_system/pub/products/search"
-            f"?{query_parameters}"
+        """Retrieve bounded candidates, filter relevance, then apply the result limit."""
+        return await search_vtex(
+            session=session, fetch=self._get_json_with_retry, base_url=self._base_url,
+            query=query, limit=self._result_limit,
+            channel=context.sales_channel if context is not None else None,
+            normalize=lambda item: normalize_carrefour_product(
+                item, city=self._city, base_url=self._base_url,
+                location_verified=context is not None,
+            ),
         )
-        data = await self._get_json_with_retry(
-            session,
-            url,
-            context=f"Carrefour query={query!r}",
-        )
-        if not isinstance(data, list):
-            logger.warning("Carrefour returned a non-list response for query %r.", query)
-            return []
-        products = [
-            product
-            for item in data
-            if (
-                product := normalize_carrefour_product(
-                    item,
-                    city=self._city,
-                    base_url=self._base_url,
-                    location_verified=context is not None,
-                )
-            )
-        ]
-        return [
-            product
-            for product in products
-            if matches_query(query=query, name=product["name"], brand=product["brand"])
-        ]
 
     async def _prepare_location_context(
         self,
@@ -179,6 +244,7 @@ class CarrefourScraper(ScraperPort):
                             headers=response.headers,
                         )
                     if response.status >= 400:
+                        invalidate_metadata(("vtex-region", self._base_url))
                         response_text = (await response.text()).strip().replace("\n", " ")
                         raise RuntimeError(
                             f"Carrefour rejected request with HTTP {response.status}: "
@@ -247,4 +313,48 @@ def normalize_carrefour_product(
         "presentation": None,
         "city": city,
         "location_verified": location_verified,
+    }
+
+
+def normalize_carrefour_catalog_product(
+    item: dict[str, Any], *, sku_index: int, city: str, base_url: str,
+) -> dict | None:
+    """Preserves SKU variants and no-stock observations for catalog scans."""
+    try:
+        product_id = str(item["productId"]).strip()
+        sku = item["items"][sku_index]
+        name = str(sku.get("name") or item["productName"]).strip()
+        sellers = sku["sellers"]
+        seller = next((candidate for candidate in sellers if candidate.get("sellerDefault")), sellers[0])
+        offer = seller["commertialOffer"]
+        price = Decimal(str(offer.get("Price") or 0))
+        quantity = Decimal(str(offer.get("AvailableQuantity") or 0))
+        if not product_id or not name:
+            return None
+    except (IndexError, InvalidOperation, KeyError, TypeError, ValueError):
+        return None
+
+    images = sku.get("images") or []
+    image_url = next(
+        (image.get("imageUrl") for image in images
+         if isinstance(image, dict) and isinstance(image.get("imageUrl"), str)), None,
+    )
+    link_text = item.get("linkText")
+    ean = sku.get("ean")
+    return {
+        "ean": ean,
+        "name": name,
+        "brand": item.get("brand") or None,
+        "categories": item.get("categories"),
+        "price": float(price) if price > 0 else None,
+        "external_id": product_id if sku_index == 0 else f"{product_id}:{sku.get('itemId') or sku_index}",
+        "source": CHAIN_SLUG,
+        "identifier_type": "gtin" if ean else "internal",
+        "url": urljoin(f"{base_url.rstrip('/')}/", f"{link_text}/p") if link_text else None,
+        "image_url": image_url,
+        "presentation": None,
+        "city": city,
+        "location_verified": True,
+        "price_basis": "online_delivery_postal_code_9000",
+        "available": bool(offer.get("IsAvailable", True)) and quantity > 0 and price > 0,
     }

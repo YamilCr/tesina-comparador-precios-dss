@@ -2,6 +2,8 @@
 
 from .sqlalchemy_models import (
     ProductIdentityReviewModel,
+    PublicationAvailabilityModel,
+    PublicationObservationModel,
     ScheduledRefreshExecutionModel,
     ScrapedProductModel,
     ScrapingRunModel,
@@ -13,6 +15,8 @@ from .sqlalchemy_ingestion_repository import SQLAlchemyIngestionRepository
 __all__ = [
     "SQLAlchemyIngestionRepository",
     "ProductIdentityReviewModel",
+    "PublicationAvailabilityModel",
+    "PublicationObservationModel",
     "ScheduledRefreshExecutionModel",
     "ScrapedProductModel",
     "ScrapingRunModel",

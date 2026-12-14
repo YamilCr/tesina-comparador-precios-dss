@@ -19,6 +19,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     Uuid,
+    false,
     func,
     text,
 )
@@ -84,7 +85,7 @@ class ScrapingRunModel(Base):
     __tablename__ = "scraping_run"
     __table_args__ = (
         CheckConstraint(
-            "estado IN ('pending', 'running', 'succeeded', 'failed')",
+            "estado IN ('pending', 'running', 'succeeded', 'partial', 'failed')",
             name="ck_scraping_run_estado_valido",
         ),
         CheckConstraint(
@@ -130,6 +131,8 @@ class ScrapingRunModel(Base):
         server_default="0",
     )
     mensaje_error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, server_default="search")
+    complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
 
     source: Mapped[ScrapingSourceModel] = relationship(back_populates="runs")
     scraped_products: Mapped[list["ScrapedProductModel"]] = relationship(back_populates="run")
@@ -144,7 +147,7 @@ class ScrapingScheduleModel(Base):
 
     __tablename__ = "scraping_schedule"
     __table_args__ = (
-        UniqueConstraint("scraping_source_id", name="uq_scraping_schedule_source"),
+        UniqueConstraint("scraping_source_id", "mode", name="uq_scraping_schedule_source_mode"),
         CheckConstraint(
             "interval_minutes BETWEEN 1 AND 10080",
             name="ck_scraping_schedule_interval",
@@ -158,7 +161,7 @@ class ScrapingScheduleModel(Base):
             name="ck_scraping_schedule_result_limit",
         ),
         CheckConstraint(
-            "timeout_seconds BETWEEN 1 AND 300",
+            "timeout_seconds BETWEEN 1 AND 7200",
             name="ck_scraping_schedule_timeout",
         ),
         CheckConstraint(
@@ -176,6 +179,10 @@ class ScrapingScheduleModel(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     queries: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, server_default="search")
+    page_size: Mapped[int] = mapped_column(Integer, nullable=False, server_default="50")
+    max_pages: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
+    max_products_per_run: Mapped[int] = mapped_column(Integer, nullable=False, server_default="5000")
     city: Mapped[str] = mapped_column(String(120), nullable=False)
     interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     retry_delay_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -219,7 +226,7 @@ class ScheduledRefreshExecutionModel(Base):
     __tablename__ = "scheduled_refresh_execution"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('running', 'succeeded', 'failed')",
+            "status IN ('running', 'succeeded', 'partial', 'failed')",
             name="ck_scheduled_refresh_execution_status",
         ),
         CheckConstraint(
@@ -294,6 +301,42 @@ class ScrapedProductModel(Base):
     )
 
     run: Mapped[ScrapingRunModel] = relationship(back_populates="scraped_products")
+
+
+class PublicationAvailabilityModel(Base):
+    """Latest observed availability for one external publication at one branch."""
+
+    __tablename__ = "publication_availability"
+    __table_args__ = (
+        UniqueConstraint("scraping_source_id", "branch_id", "external_code", name="uq_publication_availability_source_branch_code"),
+        Index("ix_publication_availability_source_branch", "scraping_source_id", "branch_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    scraping_source_id: Mapped[UUID] = mapped_column(ForeignKey("scraping_source.id"), nullable=False)
+    branch_id: Mapped[UUID] = mapped_column(ForeignKey("sucursal.id"), nullable=False)
+    external_code: Mapped[str] = mapped_column(String(255), nullable=False)
+    available: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    last_seen_run_id: Mapped[UUID] = mapped_column(ForeignKey("scraping_run.id"), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PublicationObservationModel(Base):
+    """Immutable evidence of a publication encountered in a catalog run."""
+
+    __tablename__ = "publication_observation"
+    __table_args__ = (
+        UniqueConstraint("scraping_run_id", "branch_id", "external_code", name="uq_publication_observation_run_branch_code"),
+        Index("ix_publication_observation_source_branch_code", "scraping_source_id", "branch_id", "external_code"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    scraping_run_id: Mapped[UUID] = mapped_column(ForeignKey("scraping_run.id"), nullable=False)
+    scraping_source_id: Mapped[UUID] = mapped_column(ForeignKey("scraping_source.id"), nullable=False)
+    branch_id: Mapped[UUID] = mapped_column(ForeignKey("sucursal.id"), nullable=False)
+    external_code: Mapped[str] = mapped_column(String(255), nullable=False)
+    available: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ProductIdentityReviewModel(Base):

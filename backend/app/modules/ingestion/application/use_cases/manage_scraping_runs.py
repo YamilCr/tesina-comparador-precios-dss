@@ -21,7 +21,7 @@ class StartScrapingRunUseCase:
 
     async def execute(self, command: StartScrapingRunCommand) -> ScrapingRunDTO:
         async with self._unit_of_work as uow:
-            source = await uow.ingestion.get_source_by_id(command.source_id)
+            source = await uow.ingestion.get_source_for_update(command.source_id)
             if source is None:
                 raise ValueError("Scraping source not found.")
             if not source.active:

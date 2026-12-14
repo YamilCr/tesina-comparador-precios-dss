@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 
-VALID_SCHEDULE_EXECUTION_STATUSES = frozenset({"running", "succeeded", "failed"})
+VALID_SCHEDULE_EXECUTION_STATUSES = frozenset({"running", "succeeded", "partial", "failed"})
 
 
 @dataclass
@@ -56,4 +56,12 @@ class ScheduledRefreshExecution:
         self.scraping_run_id = scraping_run_id
         self.finished_at = finished_at
         self.error_message = message[:2000]
+
+    def mark_partial(self, finished_at: datetime, scraping_run_id: UUID, reason: str) -> None:
+        if self.status != "running":
+            raise ValueError("Only running schedule executions can be partial.")
+        self.status = "partial"
+        self.scraping_run_id = scraping_run_id
+        self.finished_at = finished_at
+        self.error_message = reason[:2000]
 

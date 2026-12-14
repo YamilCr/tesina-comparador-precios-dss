@@ -8,6 +8,8 @@ from app.modules.ingestion.infrastructure.scrapers import (
     VtexRegionContext,
     normalize_changomas_product,
 )
+from app.modules.ingestion.infrastructure.scrapers import changomas_scraper
+from app.modules.ingestion.infrastructure.scrapers.changomas_scraper import normalize_changomas_catalog_product
 from app.modules.ingestion.infrastructure.scrapers.vtex_region import (
     get_changomas_location_target,
 )
@@ -102,3 +104,78 @@ def test_changomas_rejects_unconfigured_city_when_resolving_location() -> None:
 
     with pytest.raises(ValueError, match="only supports Comodoro Rivadavia"):
         ChangoMasScraper(["fernet"], city="Trelew")
+
+
+def test_changomas_catalog_keeps_sku_variants_and_explicit_no_stock() -> None:
+    item = _product_payload(stock=0)
+    item["items"].append({
+        "itemId": "1141", "name": "Fernet Branca 1 L", "ean": "7790290001186",
+        "sellers": [{"commertialOffer": {"Price": 18000, "AvailableQuantity": 4}}],
+    })
+    first = normalize_changomas_catalog_product(item, sku_index=0, city="Comodoro Rivadavia", base_url="https://example.test")
+    second = normalize_changomas_catalog_product(item, sku_index=1, city="Comodoro Rivadavia", base_url="https://example.test")
+    assert first["external_id"] == "1140" and first["available"] is False
+    assert second["external_id"] == "1140:1141" and second["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_changomas_catalog_skips_empty_categories_and_deduplicates_pages(monkeypatch) -> None:
+    scraper = ChangoMasScraper([], base_url="https://example.test", allow_empty_queries=True)
+    async def region(*args, **kwargs):
+        return VtexRegionContext(get_changomas_location_target("Comodoro Rivadavia"), "1")
+    monkeypatch.setattr(changomas_scraper, "resolve_vtex_region_context", region)
+    urls = []
+
+    def item(code):
+        payload = _product_payload()
+        payload["productId"] = code
+        return payload
+
+    async def response(session, url, *, context):
+        urls.append(url)
+        if "category/tree" in url:
+            return [{"id": 1, "name": "Almacen", "children": []}, {"id": 2, "name": "Bebidas", "children": []}]
+        if "fq=C%3A%2F1%2F" in url:
+            return []
+        if "_from=0" in url:
+            return [item("A"), item("B")]
+        if "_from=2" in url:
+            return [item("B"), item("C")]
+        return []
+
+    monkeypatch.setattr(scraper, "_get_json_with_retry", response)
+    pages = [page async for page in scraper.scan_catalog(page_size=2, max_pages=5, max_products_per_run=10)]
+    assert [[product["external_id"] for product in page] for page in pages] == [["A", "B"], ["C"]]
+    assert scraper.catalog_complete is True
+    assert any("sc=1" in url and "fq=C%3A%2F2%2F" in url for url in urls)
+
+
+@pytest.mark.asyncio
+async def test_changomas_catalog_page_limit_is_partial(monkeypatch) -> None:
+    scraper = ChangoMasScraper([], base_url="https://example.test", allow_empty_queries=True)
+    async def region(*args, **kwargs):
+        return VtexRegionContext(get_changomas_location_target("Comodoro Rivadavia"), "1")
+    monkeypatch.setattr(changomas_scraper, "resolve_vtex_region_context", region)
+
+    async def response(session, url, *, context):
+        if "category/tree" in url:
+            return [{"id": 1, "name": "Almacen", "children": []}]
+        return [_product_payload()]
+
+    monkeypatch.setattr(scraper, "_get_json_with_retry", response)
+    pages = [page async for page in scraper.scan_catalog(page_size=1, max_pages=1, max_products_per_run=10)]
+    assert len(pages) == 1
+    assert scraper.catalog_complete is False
+    assert scraper.catalog_stop_reason == "max_pages reached"
+
+
+@pytest.mark.asyncio
+async def test_changomas_catalog_requires_confirmed_location(monkeypatch) -> None:
+    scraper = ChangoMasScraper([], allow_empty_queries=True)
+    async def region(*args, **kwargs):
+        raise RuntimeError("unconfirmed")
+    monkeypatch.setattr(changomas_scraper, "resolve_vtex_region_context", region)
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        async for _ in scraper.scan_catalog(page_size=2, max_pages=1, max_products_per_run=2):
+            pass
+    assert scraper.catalog_complete is False

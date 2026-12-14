@@ -77,14 +77,14 @@ SCRAPING_SOURCES = (
         "name": "La Anonima Playwright catalog pilot",
         "base_url": "https://www.laanonima.com.ar",
         "scraper_key": "la_anonima",
-        "branch_key": "la_anonima_centro",
+        "branch_key": "la_anonima_13_diciembre",
     },
     {
         "supermarket": "La Coope",
         "name": "La Coope public catalog pilot",
         "base_url": "https://api.lacoopeencasa.coop",
         "scraper_key": "coope",
-        "branch_key": "la_coope_kennedy_145",
+        "branch_key": "la_coope_gregorio_mayo",
     },
     {
         "supermarket": "Maxiconsumo",

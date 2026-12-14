@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.modules.ingestion.application.dto import (
     ScheduledRefreshExecutionDTO,
@@ -25,10 +25,47 @@ UnitOfWorkFactory = Callable[[], UnitOfWorkPort]
 ProductSearchIndexFactory = Callable[[], ProductSearchIndexPort | None]
 
 
-def _create_scheduled_scraper(
+def create_scheduled_scraper(
     source: ScrapingSource,
     schedule: ScrapingSchedule,
 ) -> ScraperPort:
+    if schedule.mode == "full_catalog":
+        if source.scraper_key == "jumbo":
+            from app.modules.ingestion.infrastructure.scrapers.jumbo_scraper import JumboScraper
+            return JumboScraper([], city=schedule.city, base_url=source.base_url, allow_empty_queries=True)
+        if source.scraper_key == "carrefour":
+            from app.modules.ingestion.infrastructure.scrapers.carrefour_scraper import CarrefourScraper
+            return CarrefourScraper(
+                [], city=schedule.city, base_url=source.base_url,
+                allow_empty_queries=True, allow_unverified_location_fallback=False,
+            )
+        if source.scraper_key == "changomas":
+            from app.modules.ingestion.infrastructure.scrapers.changomas_scraper import ChangoMasScraper
+            return ChangoMasScraper(
+                [], city=schedule.city, base_url=source.base_url,
+                allow_empty_queries=True, allow_unverified_location_fallback=False,
+            )
+        if source.scraper_key == "maxiconsumo":
+            from app.modules.ingestion.infrastructure.scrapers.maxiconsumo_scraper import MaxiconsumoScraper
+            return MaxiconsumoScraper(
+                [], city=schedule.city, base_url=source.base_url, allow_empty_queries=True,
+            )
+        if source.scraper_key == "coope":
+            from app.modules.ingestion.infrastructure.scrapers.coope_scraper import CoopeScraper
+            return CoopeScraper(
+                [], city=schedule.city, base_url=source.base_url, allow_empty_queries=True,
+            )
+        if source.scraper_key == "la_anonima":
+            from app.modules.ingestion.infrastructure.scrapers.la_anonima_scraper import (
+                LaAnonimaScraper,
+            )
+            return LaAnonimaScraper(
+                [], city=schedule.city, base_url=source.base_url, allow_empty_queries=True,
+            )
+        raise ValueError(
+            "Full catalog scanning is currently supported only for Jumbo, Carrefour, "
+            "Chango Mas, Maxiconsumo, La Coope and La Anonima."
+        )
     return create_scraper_for_source(
         source,
         queries=list(schedule.queries),
@@ -50,7 +87,7 @@ class ScrapingScheduler:
         lease_seconds: int = 900,
         scraper_factory: Callable[
             [ScrapingSource, ScrapingSchedule], ScraperPort
-        ] = _create_scheduled_scraper,
+        ] = create_scheduled_scraper,
         product_search_index_factory: ProductSearchIndexFactory | None = None,
     ) -> None:
         if poll_seconds < 1 or batch_size < 1 or max_concurrency < 1:
@@ -94,7 +131,7 @@ class ScrapingScheduler:
             ).execute(
                 now=now,
                 lease_seconds=self._lease_seconds,
-                limit=self._batch_size,
+                limit=min(self._batch_size, self._max_concurrency),
             )
             if not claimed:
                 return []
@@ -117,7 +154,7 @@ class ScrapingScheduler:
     ) -> ScheduledRefreshExecutionDTO | None:
         try:
             async with semaphore:
-                return await RunScrapingScheduleUseCase(
+                execute_task = asyncio.create_task(RunScrapingScheduleUseCase(
                     self._unit_of_work_factory(),
                     self._scraper_factory,
                     product_search_index=(
@@ -128,10 +165,38 @@ class ScrapingScheduler:
                 ).execute(
                     schedule.id,
                     scheduled_for=schedule.next_run_at,
-                )
+                ))
+                heartbeat_task = asyncio.create_task(self._renew_lease_until_done(schedule, execute_task))
+                try:
+                    done, _ = await asyncio.wait({execute_task, heartbeat_task}, return_when=asyncio.FIRST_COMPLETED)
+                    if heartbeat_task in done and heartbeat_task.exception() is not None:
+                        execute_task.cancel()
+                        await asyncio.gather(execute_task, return_exceptions=True)
+                        raise heartbeat_task.exception()
+                    return await execute_task
+                finally:
+                    heartbeat_task.cancel()
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
         except Exception:
             logger.exception("Unexpected scheduler failure for schedule %s", schedule.id)
             return None
+
+    async def _renew_lease_until_done(self, schedule: ScrapingScheduleDTO, execution: asyncio.Task) -> None:
+        previous = schedule.locked_until
+        if previous is None:
+            raise RuntimeError("Claimed schedule has no lease.")
+        while not execution.done():
+            await asyncio.sleep(max(1, self._lease_seconds // 3))
+            if execution.done():
+                return
+            next_until = datetime.now(timezone.utc) + timedelta(seconds=self._lease_seconds)
+            async with self._unit_of_work_factory() as uow:
+                renewed = await uow.ingestion.renew_schedule_lease(schedule.id, previous, next_until)
+                if renewed:
+                    await uow.commit()
+            if not renewed:
+                raise RuntimeError("Scheduler lease was lost during catalog scan.")
+            previous = next_until
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():

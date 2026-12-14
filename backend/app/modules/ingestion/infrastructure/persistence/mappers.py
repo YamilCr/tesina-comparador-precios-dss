@@ -66,6 +66,8 @@ def scraping_run_model_to_entity(model: ScrapingRunModel) -> ScrapingRun:
         items_scraped=model.items_extraidos,
         items_loaded=model.items_cargados,
         error_message=model.mensaje_error,
+        mode=model.mode,
+        complete=model.complete,
     )
 
 
@@ -80,6 +82,8 @@ def scraping_run_entity_to_model(entity: ScrapingRun) -> ScrapingRunModel:
         items_extraidos=entity.items_scraped,
         items_cargados=entity.items_loaded,
         mensaje_error=entity.error_message,
+        mode=entity.mode,
+        complete=entity.complete,
     )
 
 
@@ -90,6 +94,10 @@ def scraping_schedule_model_to_entity(model: ScrapingScheduleModel) -> ScrapingS
         scraping_source_id=model.scraping_source_id,
         name=model.name,
         queries=tuple(model.queries),
+        mode=model.mode,
+        page_size=model.page_size,
+        max_pages=model.max_pages,
+        max_products_per_run=model.max_products_per_run,
         city=model.city,
         interval_minutes=model.interval_minutes,
         retry_delay_minutes=model.retry_delay_minutes,
@@ -111,6 +119,10 @@ def scraping_schedule_entity_to_model(entity: ScrapingSchedule) -> ScrapingSched
         scraping_source_id=entity.scraping_source_id,
         name=entity.name,
         queries=list(entity.queries),
+        mode=entity.mode,
+        page_size=entity.page_size,
+        max_pages=entity.max_pages,
+        max_products_per_run=entity.max_products_per_run,
         city=entity.city,
         interval_minutes=entity.interval_minutes,
         retry_delay_minutes=entity.retry_delay_minutes,

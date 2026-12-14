@@ -34,14 +34,28 @@ class SearchProductsUseCase:
         query: SearchProductsQuery,
         *,
         category_id: UUID | None = None,
+        source_ids: list[UUID] | None = None,
+        city_id: UUID | None = None,
+        branch_ids: list[UUID] | None = None,
     ) -> list[ProductDTO]:
         """Busca productos y devuelve DTOs sin exponer scores semánticos."""
         async with self._uow as uow:
-            textual_products = await uow.products.search_by_name(query.query, query.limit)
+            availability_filtered = any(
+                value is not None for value in (source_ids, city_id, branch_ids)
+            )
+            search_limit = 1000 if availability_filtered else query.limit
+            textual_products = await uow.products.search_by_name(query.query, search_limit)
             textual_products = _filter_by_category(textual_products, category_id)
 
             if textual_products:
-                return [ProductDTO.from_entity(product) for product in textual_products]
+                textual_products = await _filter_by_availability(
+                    uow.products,
+                    textual_products,
+                    source_ids=source_ids,
+                    city_id=city_id,
+                    branch_ids=branch_ids,
+                )
+                return [ProductDTO.from_entity(product) for product in textual_products[:query.limit]]
 
             if not self._vector_search_enabled or self._search_index is None:
                 return [ProductDTO.from_entity(product) for product in textual_products]
@@ -64,6 +78,13 @@ class SearchProductsUseCase:
                 return [ProductDTO.from_entity(product) for product in textual_products]
             semantic_products = await uow.products.list_active_by_ids(semantic_ids)
             semantic_products = _filter_by_category(semantic_products, category_id)
+            semantic_products = await _filter_by_availability(
+                uow.products,
+                semantic_products,
+                source_ids=source_ids,
+                city_id=city_id,
+                branch_ids=branch_ids,
+            )
             products = _merge_products(textual_products, semantic_products, limit=query.limit)
             return [ProductDTO.from_entity(product) for product in products]
 
@@ -93,3 +114,22 @@ def _merge_products(
         if len(merged) >= limit:
             break
     return merged
+
+
+async def _filter_by_availability(
+    repository,
+    products: list[Product],
+    *,
+    source_ids: list[UUID] | None,
+    city_id: UUID | None,
+    branch_ids: list[UUID] | None,
+) -> list[Product]:
+    if all(value is None for value in (source_ids, city_id, branch_ids)):
+        return products
+    available_ids = await repository.available_product_ids(
+        [product.id for product in products],
+        source_ids=source_ids,
+        city_id=city_id,
+        branch_ids=branch_ids,
+    )
+    return [product for product in products if product.id in available_ids]

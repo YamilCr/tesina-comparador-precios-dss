@@ -55,6 +55,9 @@ async def list_products(
     search_index: ProductSearchIndexDependency,
     q: str | None = Query(default=None, max_length=120),
     category_id: UUID | None = None,
+    source_ids: list[UUID] | None = Query(default=None),
+    city_id: UUID | None = None,
+    branch_ids: list[UUID] | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ) -> dict:
@@ -68,14 +71,21 @@ async def list_products(
         ).execute(
             ProductSearchQuery(query=q, limit=page_size),
             category_id=category_id,
+            source_ids=source_ids,
+            city_id=city_id,
+            branch_ids=branch_ids,
         )
     else:
         products = await ListActiveProductsUseCase(uow).execute(
-            ProductListQuery(limit=page_size, offset=(page - 1) * page_size)
+            ProductListQuery(
+                limit=page_size,
+                offset=(page - 1) * page_size,
+            ),
+            category_id=category_id,
+            source_ids=source_ids,
+            city_id=city_id,
+            branch_ids=branch_ids,
         )
-
-    if category_id is not None and not (q and q.strip()):
-        products = [product for product in products if product.category_id == category_id]
 
     category_names, brand_names = await _product_display_names(uow, products)
 

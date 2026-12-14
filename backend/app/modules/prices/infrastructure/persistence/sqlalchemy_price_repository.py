@@ -3,10 +3,11 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.catalog.infrastructure.persistence.sqlalchemy_models import ProductSourceModel
+from app.modules.ingestion.infrastructure.persistence.sqlalchemy_models import PublicationAvailabilityModel, ScrapingSourceModel
 from app.modules.prices.domain.entities import Price
 from app.modules.prices.domain.ports import PriceRepositoryPort
 
@@ -21,6 +22,21 @@ class SQLAlchemyPriceRepository(PriceRepositoryPort):
         """Recibe una sesión cuyo ciclo de vida pertenece a la capa llamadora."""
         self._session = session
 
+    @staticmethod
+    def _publication_is_available():
+        unavailable = (
+            select(PublicationAvailabilityModel.id)
+            .join(ScrapingSourceModel, PublicationAvailabilityModel.scraping_source_id == ScrapingSourceModel.id)
+            .where(
+                ScrapingSourceModel.supermercado_id == ProductSourceModel.supermercado_id,
+                PublicationAvailabilityModel.branch_id == PriceModel.sucursal_id,
+                PublicationAvailabilityModel.external_code == ProductSourceModel.codigo_externo,
+                PublicationAvailabilityModel.available.is_(False),
+            )
+            .correlate(ProductSourceModel, PriceModel)
+        )
+        return ~exists(unavailable)
+
     async def get_by_id(self, price_id: UUID) -> Price | None:
         """Obtiene un precio por identificador."""
         model = await self._session.get(PriceModel, price_id)
@@ -30,9 +46,11 @@ class SQLAlchemyPriceRepository(PriceRepositoryPort):
         """Busca precios disponibles de una publicación, recientes primero."""
         models = await self._session.scalars(
             select(PriceModel)
+            .join(ProductSourceModel, PriceModel.producto_fuente_id == ProductSourceModel.id)
             .where(
                 PriceModel.producto_fuente_id == product_source_id,
                 PriceModel.disponible.is_(True),
+                self._publication_is_available(),
             )
             .order_by(PriceModel.fecha_relevamiento.desc())
         )
@@ -42,9 +60,11 @@ class SQLAlchemyPriceRepository(PriceRepositoryPort):
         """Busca precios disponibles de una sucursal, recientes primero."""
         models = await self._session.scalars(
             select(PriceModel)
+            .join(ProductSourceModel, PriceModel.producto_fuente_id == ProductSourceModel.id)
             .where(
                 PriceModel.sucursal_id == branch_id,
                 PriceModel.disponible.is_(True),
+                self._publication_is_available(),
             )
             .order_by(PriceModel.fecha_relevamiento.desc())
         )
@@ -61,6 +81,7 @@ class SQLAlchemyPriceRepository(PriceRepositoryPort):
             .where(
                 ProductSourceModel.producto_id.in_(product_ids),
                 PriceModel.disponible.is_(True),
+                self._publication_is_available(),
             )
             .order_by(PriceModel.fecha_relevamiento.desc())
         )
@@ -81,6 +102,7 @@ class SQLAlchemyPriceRepository(PriceRepositoryPort):
             .where(
                 ProductSourceModel.producto_id.in_(product_ids),
                 PriceModel.disponible.is_(True),
+                self._publication_is_available(),
             )
             .order_by(PriceModel.sucursal_id, PriceModel.fecha_relevamiento.desc())
         )

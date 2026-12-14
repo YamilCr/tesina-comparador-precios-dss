@@ -1,4 +1,4 @@
-"""Tests for La Anonima normalization and pooled browser orchestration."""
+"""Tests for La Anonima's server-rendered Comodoro catalog adapter."""
 
 import asyncio
 
@@ -8,10 +8,14 @@ from app.modules.ingestion.infrastructure.scrapers import (
     LaAnonimaScraper,
     normalize_la_anonima_product,
 )
-from app.modules.ingestion.infrastructure.scrapers import la_anonima_scraper as scraper_module
+from app.modules.ingestion.infrastructure.scrapers.la_anonima_scraper import (
+    SUPERMARKET_ROOT_CATEGORIES,
+    parse_la_anonima_catalog_html,
+    parse_la_anonima_supermarket_categories,
+)
 
 
-def test_normalize_la_anonima_product_keeps_browser_card_fields() -> None:
+def test_normalize_la_anonima_product_keeps_catalog_fields() -> None:
     product = normalize_la_anonima_product(
         {
             "id": "0231071",
@@ -39,7 +43,9 @@ def test_normalize_la_anonima_product_keeps_browser_card_fields() -> None:
         "image_url": "https://laanonima.test/coca.jpg",
         "presentation": "unidad",
         "city": "Comodoro Rivadavia",
+        "available": True,
         "location_verified": True,
+        "price_basis": "online_supermarket_branch_47",
     }
 
 
@@ -52,70 +58,140 @@ def test_normalize_la_anonima_product_rejects_invalid_price() -> None:
     )
 
 
+def test_normalize_la_anonima_product_keeps_api_decimal_point() -> None:
+    product = normalize_la_anonima_product(
+        {"id": "1", "name": "Producto", "price": "1250.50"}
+    )
+
+    assert product is not None
+    assert product["price"] == 1250.5
+
+
+def _card(code: str, *, name: str | None = None, supermarket: bool = True) -> str:
+    return f"""
+    <div id-codigo-producto="{code}" class="producto-item large-4 cell">
+      <a href="/producto-{code}/art_{code}/" data-codigo="{code}"
+         data-nombre="{name or f'Leche entera {code}'}" data-marca="Marca"
+         data-precio="1250">
+        <img class="lazy" data-src="https://images.test/{code}.jpg">
+        <input class="es-articulo-super" value="{'S' if supermarket else 'N'}">
+      </a>
+    </div>
+    """
+
+
+def test_parse_la_anonima_catalog_html_extracts_only_supermarket_cards() -> None:
+    products, cards_seen, invalid_cards = parse_la_anonima_catalog_html(
+        _card("100") + _card("200", supermarket=False)
+    )
+
+    assert cards_seen == 2
+    assert invalid_cards == 1
+    assert [product["external_id"] for product in products] == ["100"]
+    assert products[0]["image_url"] == "https://images.test/100.jpg"
+
+
+def test_parse_la_anonima_navigation_keeps_verified_grocery_roots_in_order() -> None:
+    links = "".join(
+        f'<a href="{path}">category</a>'
+        for path in SUPERMARKET_ROOT_CATEGORIES.values()
+    )
+    links += '<a href="https://evil.test/almacen/n1_512/">external</a>'
+    links += '<a href="/electrohogar/n1_74/">electro</a>'
+
+    assert parse_la_anonima_supermarket_categories(links) == [
+        f"https://www.laanonima.com.ar{path}"
+        for path in SUPERMARKET_ROOT_CATEGORIES.values()
+    ]
+
+
 @pytest.mark.asyncio
-async def test_la_anonima_scraper_uses_bounded_pool_and_deduplicates(monkeypatch) -> None:
-    pool_configuration = {}
+async def test_la_anonima_search_filters_results_and_applies_limit() -> None:
+    scraper = LaAnonimaScraper(["leche"], result_limit=1)
 
-    class FakePool:
-        def __init__(self, *, max_workers, context_options):
-            pool_configuration.update(
-                max_workers=max_workers,
-                user_agent=context_options["user_agent"],
-            )
+    async def response(*_args, **_kwargs):
+        return _card("100") + _card("200", name="Arroz largo fino")
 
-        async def __aenter__(self):
-            return self
+    scraper._get_text_with_retry = response
+    products = await scraper.search_product(None, "leche")
 
-        async def __aexit__(self, exc_type, exc, traceback):
-            return None
+    assert [product["external_id"] for product in products] == ["100"]
 
-        async def run(self, operation):
-            return await operation(object())
 
-    monkeypatch.setattr(scraper_module, "PlaywrightWorkerPool", FakePool)
-    monkeypatch.setattr(scraper_module, "_requires_dedicated_playwright_loop", lambda: False)
-    scraper = LaAnonimaScraper(["coca cola", "coca"])
+@pytest.mark.asyncio
+async def test_la_anonima_search_deduplicates_concurrent_queries() -> None:
+    scraper = LaAnonimaScraper(["leche entera", "leche"])
 
-    async def fake_search(_page, query):
+    async def search(_session, _query):
         await asyncio.sleep(0)
-        return [
-            {
-                "external_id": "0231071",
-                "name": query,
-                "price": 6700,
-            }
-        ]
+        return [{"external_id": "100", "name": "Leche", "price": 1250}]
 
-    scraper.search_product = fake_search
-
+    scraper.search_product = search
     products = await scraper.scrape()
 
-    assert pool_configuration["max_workers"] == 2
-    assert "Mozilla/5.0" in pool_configuration["user_agent"]
     assert len(products) == 1
-    assert products[0]["external_id"] == "0231071"
+    assert products[0]["external_id"] == "100"
 
 
 @pytest.mark.asyncio
-async def test_la_anonima_scraper_delegates_windows_selector_loop_to_proactor_thread(
-    monkeypatch,
-) -> None:
-    delegated = {}
-    expected = [{"external_id": "0231071", "name": "Coca Cola", "price": 6700}]
-
-    async def fake_to_thread(operation, scraper):
-        delegated["operation"] = operation
-        delegated["scraper"] = scraper
-        return expected
-
-    monkeypatch.setattr(scraper_module, "_requires_dedicated_playwright_loop", lambda: True)
-    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
-    scraper = LaAnonimaScraper(["coca cola"])
-
-    products = await scraper.scrape()
-
-    assert products == expected
-    assert delegated == {
-        "operation": scraper_module._run_in_proactor_loop,
-        "scraper": scraper,
+async def test_la_anonima_catalog_streams_categories_and_deduplicates() -> None:
+    scraper = LaAnonimaScraper([], allow_empty_queries=True)
+    home = "".join(
+        f'<a href="{path}">category</a>'
+        for path in SUPERMARKET_ROOT_CATEGORIES.values()
+    )
+    category_bodies = {
+        f"https://www.laanonima.com.ar{path}": _card(str(index)) + _card("shared")
+        for index, path in enumerate(SUPERMARKET_ROOT_CATEGORIES.values(), start=1)
     }
+
+    async def verify(_session):
+        return None
+
+    async def response(_session, url, *, context):
+        return home if url.endswith("/supermercado/") else category_bodies[url]
+
+    scraper._verify_catalog_location = verify
+    scraper._get_text_with_retry = response
+    batches = [
+        batch
+        async for batch in scraper.scan_catalog(
+            page_size=2,
+            max_pages=20,
+            max_products_per_run=100,
+        )
+    ]
+
+    codes = [product["external_id"] for batch in batches for product in batch]
+    assert codes == ["1", "shared", "2", "3", "4", "5", "6", "7", "8", "9"]
+    assert scraper.catalog_complete is True
+
+
+@pytest.mark.asyncio
+async def test_la_anonima_catalog_page_limit_is_partial() -> None:
+    scraper = LaAnonimaScraper([], allow_empty_queries=True)
+    home = "".join(
+        f'<a href="{path}">category</a>'
+        for path in SUPERMARKET_ROOT_CATEGORIES.values()
+    )
+
+    async def verify(_session):
+        return None
+
+    async def response(_session, url, *, context):
+        return home if url.endswith("/supermercado/") else _card("100")
+
+    scraper._verify_catalog_location = verify
+    scraper._get_text_with_retry = response
+    batches = [
+        batch
+        async for batch in scraper.scan_catalog(
+            page_size=10,
+            max_pages=1,
+            max_products_per_run=100,
+        )
+    ]
+
+    assert sum(len(batch) for batch in batches) == 1
+    assert scraper.catalog_complete is False
+    assert scraper.catalog_stop_reason == "max_pages reached"

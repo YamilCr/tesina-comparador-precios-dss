@@ -47,6 +47,8 @@ class ScrapingRunDTO:
     items_scraped: int
     items_loaded: int
     error_message: str | None
+    mode: str = "search"
+    complete: bool = False
 
     @classmethod
     def from_entity(cls, run: ScrapingRun) -> "ScrapingRunDTO":
@@ -59,6 +61,8 @@ class ScrapingRunDTO:
             items_scraped=run.items_scraped,
             items_loaded=run.items_loaded,
             error_message=run.error_message,
+            mode=run.mode,
+            complete=run.complete,
         )
 
 
@@ -79,6 +83,10 @@ class ScrapingScheduleDTO:
     consecutive_failures: int
     created_at: datetime | None
     updated_at: datetime | None
+    mode: str = "search"
+    page_size: int = 50
+    max_pages: int = 100
+    max_products_per_run: int = 5000
 
     @classmethod
     def from_entity(cls, schedule: ScrapingSchedule) -> "ScrapingScheduleDTO":
@@ -98,6 +106,10 @@ class ScrapingScheduleDTO:
             consecutive_failures=schedule.consecutive_failures,
             created_at=schedule.created_at,
             updated_at=schedule.updated_at,
+            mode=schedule.mode,
+            page_size=schedule.page_size,
+            max_pages=schedule.max_pages,
+            max_products_per_run=schedule.max_products_per_run,
         )
 
 
@@ -155,6 +167,8 @@ class ConcurrentScrapingSourceResultDTO:
     duration_ms: int
     load: "EtlLoadResultDTO | None" = None
     error_message: str | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
 
 
 @dataclass(frozen=True)

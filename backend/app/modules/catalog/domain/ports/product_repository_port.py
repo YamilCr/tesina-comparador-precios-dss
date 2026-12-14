@@ -29,6 +29,22 @@ class ProductRepositoryPort(ABC):
     async def list_active_by_ids(self, product_ids: list[UUID]) -> list[Product]:
         """Lista productos activos por identificador preservando el orden pedido."""
 
+    async def available_product_ids(
+        self,
+        product_ids: list[UUID],
+        *,
+        source_ids: list[UUID] | None = None,
+        city_id: UUID | None = None,
+        branch_ids: list[UUID] | None = None,
+    ) -> set[UUID]:
+        """Returns products represented by active selected sources and branches."""
+        return set(product_ids)
+
+    async def find_identity_candidates(self, name: str, brand: str | None, limit: int = 200,
+                                       unit_measure: str | None = None, net_content=None) -> list[Product]:
+        """Returns a bounded lexical candidate set for large-catalog identity matching."""
+        raise NotImplementedError
+
     @abstractmethod
     async def save(self, product: Product) -> Product:
         """Guarda un producto y devuelve su representación de dominio."""

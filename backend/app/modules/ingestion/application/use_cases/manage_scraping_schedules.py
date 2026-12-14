@@ -26,6 +26,20 @@ def _require_aware(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _supports_full_catalog_source(scraper_key: str, base_url: str) -> bool:
+    if scraper_key not in {
+        "jumbo", "carrefour", "changomas", "maxiconsumo", "coope", "la_anonima",
+    }:
+        return False
+    if scraper_key == "maxiconsumo":
+        return base_url.rstrip("/").casefold() == "https://www.maxiconsumo.com/sucursal_comodoro_rivadavia"
+    if scraper_key == "coope":
+        return base_url.rstrip("/").casefold() == "https://api.lacoopeencasa.coop"
+    if scraper_key == "la_anonima":
+        return base_url.rstrip("/").casefold() == "https://www.laanonima.com.ar"
+    return True
+
+
 class CreateScrapingScheduleUseCase:
     def __init__(
         self,
@@ -48,8 +62,10 @@ class CreateScrapingScheduleUseCase:
                 raise ValueError("Scraping source not found.")
             if command.enabled and not source.active:
                 raise ValueError("Cannot enable a schedule for an inactive source.")
-            if await uow.ingestion.get_schedule_by_source_id(source.id) is not None:
-                raise ValueError("Scraping source already has a schedule.")
+            if command.mode == "full_catalog" and (not _supports_full_catalog_source(source.scraper_key, source.base_url) or source.branch_id is None or command.city.strip().casefold() != "comodoro rivadavia"):
+                raise ValueError("Full catalog requires a supported Comodoro Rivadavia source and branch; Maxiconsumo must use its Comodoro storefront URL.")
+            if any(plan.mode == command.mode for plan in await uow.ingestion.list_schedules_for_source(source.id)):
+                raise ValueError("Scraping source already has a schedule for this mode.")
 
             schedule = ScrapingSchedule(
                 id=uuid4(),
@@ -63,6 +79,10 @@ class CreateScrapingScheduleUseCase:
                 timeout_seconds=command.timeout_seconds,
                 next_run_at=next_run_at,
                 enabled=command.enabled,
+                mode=command.mode,
+                page_size=command.page_size,
+                max_pages=command.max_pages,
+                max_products_per_run=command.max_products_per_run,
                 created_at=now,
                 updated_at=now,
             )
@@ -91,6 +111,15 @@ class UpdateScrapingScheduleUseCase:
                 raise ValueError("Scraping source not found.")
             if command.enabled is True and not source.active:
                 raise ValueError("Cannot enable a schedule for an inactive source.")
+            target_mode = command.mode or schedule.mode
+            target_city = command.city or schedule.city
+            if target_mode == "full_catalog" and (not _supports_full_catalog_source(source.scraper_key, source.base_url) or source.branch_id is None or target_city.strip().casefold() != "comodoro rivadavia"):
+                raise ValueError("Full catalog requires a supported Comodoro Rivadavia source and branch; Maxiconsumo must use its Comodoro storefront URL.")
+            if target_mode != schedule.mode and any(
+                plan.id != schedule.id and plan.mode == target_mode
+                for plan in await uow.ingestion.list_schedules_for_source(source.id)
+            ):
+                raise ValueError("Scraping source already has a schedule for this mode.")
             schedule.update_configuration(
                 name=command.name,
                 queries=command.queries,
@@ -105,6 +134,10 @@ class UpdateScrapingScheduleUseCase:
                     else None
                 ),
                 enabled=command.enabled,
+                mode=command.mode,
+                page_size=command.page_size,
+                max_pages=command.max_pages,
+                max_products_per_run=command.max_products_per_run,
             )
             schedule.updated_at = now
             if command.enabled is False:

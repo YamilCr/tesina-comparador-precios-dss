@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+from yarl import URL
+
+from .metadata_cache import cached_metadata
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,19 @@ CHANGOMAS_LOCATION_TARGETS = {
         state="CH",
     ),
 }
+
+JUMBO_LOCATION_TARGETS = {
+    "comodoro rivadavia": VtexLocationTarget(
+        city="Comodoro Rivadavia", postal_code="9000", state="CH",
+    ),
+}
+
+
+def get_jumbo_location_target(city: str) -> VtexLocationTarget:
+    target = JUMBO_LOCATION_TARGETS.get(city.strip().casefold())
+    if target is None:
+        raise LookupError(f"Jumbo has no verified VTEX location target for {city!r}.")
+    return target
 
 
 def get_carrefour_location_target(city: str) -> VtexLocationTarget:
@@ -92,8 +108,67 @@ async def resolve_vtex_region_context(
     target: VtexLocationTarget,
     sales_channel: str = "1",
     source_name: str,
+    use_session_api: bool = False,
 ) -> VtexRegionContext:
     """Sets the VTEX checkout address and verifies the returned postal-code context."""
+    # Anonymous storefront sessions are isolated by source, city, postal code and channel.
+    # Reuse only verified context and its cookies; prices are always fetched anew.
+    key = ("vtex-region", base_url.rstrip("/"), target, sales_channel, use_session_api)
+
+    async def resolve():
+        if use_session_api:
+            context = await _resolve_session_context(
+                session, base_url=base_url, target=target, source_name=source_name,
+            )
+        else:
+            context = await _resolve_fresh_context(
+                session, base_url=base_url, target=target,
+                sales_channel=sales_channel, source_name=source_name,
+            )
+        cookies = {name: morsel.value for name, morsel in
+                   session.cookie_jar.filter_cookies(URL(base_url)).items()}
+        return context, cookies
+
+    context, cookies = await cached_metadata(key, resolve)
+    session.cookie_jar.update_cookies(cookies, response_url=URL(base_url))
+    return context
+
+
+async def _resolve_session_context(
+    session: aiohttp.ClientSession, *, base_url: str, target: VtexLocationTarget,
+    source_name: str,
+) -> VtexRegionContext:
+    """Resolve the storefront channel and region together, not a default checkout channel."""
+    payload = {"public": {
+        "country": {"value": target.country},
+        "postalCode": {"value": target.postal_code},
+    }}
+    url = (f"{base_url.rstrip('/')}/api/sessions?"
+           "items=public.country,public.postalCode,store.channel,checkout.regionId")
+    data = await _post_json(session, url, payload)
+    namespaces = data.get("namespaces", {}) if isinstance(data, dict) else {}
+    if not isinstance(namespaces, dict):
+        raise VtexRegionContextError(f"{source_name} returned invalid session namespaces.")
+
+    def value(namespace, field):
+        section = namespaces.get(namespace, {})
+        entry = section.get(field, {}) if isinstance(section, dict) else {}
+        return entry.get("value") if isinstance(entry, dict) else None
+
+    channel = value("store", "channel")
+    region = value("checkout", "regionId")
+    if (value("public", "country") != target.country
+            or value("public", "postalCode") != target.postal_code
+            or not isinstance(channel, str) or not channel.strip()
+            or not isinstance(region, str) or not region.strip()):
+        raise VtexRegionContextError(f"{source_name} did not confirm storefront country, postal code, channel and region.")
+    return VtexRegionContext(target=target, sales_channel=channel)
+
+
+async def _resolve_fresh_context(
+    session: aiohttp.ClientSession, *, base_url: str, target: VtexLocationTarget,
+    sales_channel: str, source_name: str,
+) -> VtexRegionContext:
     order_form = await _get_json(session, f"{base_url.rstrip('/')}/api/checkout/pub/orderForm")
     order_form_id = order_form.get("orderFormId") if isinstance(order_form, dict) else None
     if not isinstance(order_form_id, str) or not order_form_id.strip():
@@ -122,7 +197,7 @@ async def _get_json(session: aiohttp.ClientSession, url: str) -> Any:
 async def _post_json(session: aiohttp.ClientSession, url: str, payload: dict[str, Any]) -> Any:
     async with session.post(url, json=payload) as response:
         if response.status >= 400:
-            raise VtexRegionContextError(f"VTEX shipping data request returned HTTP {response.status}.")
+            raise VtexRegionContextError(f"VTEX context request returned HTTP {response.status}.")
         return await response.json(content_type=None)
 
 

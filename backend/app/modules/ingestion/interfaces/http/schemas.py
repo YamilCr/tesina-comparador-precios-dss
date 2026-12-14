@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CreateScrapingSourceRequest(BaseModel):
@@ -49,27 +49,53 @@ class ConcurrentRefreshScrapingSourcesRequest(RefreshScrapingSourceRequest):
     timeout_seconds: int = Field(default=20, ge=1, le=60)
 
 
+class RecoverProductPricesRequest(BaseModel):
+    product_ids: list[UUID] = Field(min_length=1, max_length=20)
+    source_ids: list[UUID] = Field(min_length=1, max_length=10)
+    city_id: UUID
+    branch_ids: list[UUID] | None = Field(default=None, max_length=100)
+    refresh_missing: bool = True
+
+
 class CreateScrapingScheduleRequest(BaseModel):
     source_id: UUID
     name: str = Field(min_length=1, max_length=255)
-    queries: list[str] = Field(min_length=1, max_length=5)
+    mode: Literal["search", "full_catalog"] = "search"
+    queries: list[str] = Field(default_factory=list, max_length=5)
     city: str = Field(default="Comodoro Rivadavia", min_length=1, max_length=120)
     interval_minutes: int = Field(default=1440, ge=1, le=10080)
     retry_delay_minutes: int = Field(default=5, ge=1, le=1440)
     result_limit: int = Field(default=10, ge=1, le=20)
-    timeout_seconds: int = Field(default=60, ge=1, le=300)
+    timeout_seconds: int = Field(default=60, ge=1, le=7200)
+    page_size: int = Field(default=50, ge=1, le=50)
+    max_pages: int = Field(default=100, ge=1, le=1000)
+    max_products_per_run: int = Field(default=5000, ge=1, le=100000)
     next_run_at: datetime | None = None
     enabled: bool = True
 
+    @model_validator(mode="after")
+    def validate_mode(self):
+        if self.mode == "full_catalog" and "timeout_seconds" not in self.model_fields_set:
+            self.timeout_seconds = 3600
+        if self.mode == "search" and not self.queries:
+            raise ValueError("Search plans require queries.")
+        if self.mode == "full_catalog" and self.queries:
+            raise ValueError("Full catalog plans do not accept queries.")
+        return self
+
 
 class UpdateScrapingScheduleRequest(BaseModel):
+    mode: Literal["search", "full_catalog"] | None = None
     name: str | None = Field(default=None, min_length=1, max_length=255)
-    queries: list[str] | None = Field(default=None, min_length=1, max_length=5)
+    queries: list[str] | None = Field(default=None, max_length=5)
     city: str | None = Field(default=None, min_length=1, max_length=120)
     interval_minutes: int | None = Field(default=None, ge=1, le=10080)
     retry_delay_minutes: int | None = Field(default=None, ge=1, le=1440)
     result_limit: int | None = Field(default=None, ge=1, le=20)
-    timeout_seconds: int | None = Field(default=None, ge=1, le=300)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=7200)
+    page_size: int | None = Field(default=None, ge=1, le=50)
+    max_pages: int | None = Field(default=None, ge=1, le=1000)
+    max_products_per_run: int | None = Field(default=None, ge=1, le=100000)
     next_run_at: datetime | None = None
     enabled: bool | None = None
 
@@ -94,6 +120,8 @@ class ScrapingRunResponse(BaseModel):
     items_scraped: int
     items_loaded: int
     error_message: str | None
+    mode: Literal["search", "full_catalog"]
+    complete: bool
 
 
 class ScrapingScheduleResponse(BaseModel):
@@ -101,6 +129,10 @@ class ScrapingScheduleResponse(BaseModel):
     scraping_source_id: UUID
     name: str
     queries: list[str]
+    mode: Literal["search", "full_catalog"]
+    page_size: int
+    max_pages: int
+    max_products_per_run: int
     city: str
     interval_minutes: int
     retry_delay_minutes: int
@@ -148,6 +180,8 @@ class ConcurrentScrapingSourceResultResponse(BaseModel):
     duration_ms: int
     load: EtlLoadResultResponse | None = None
     error_message: str | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
 
 
 class ConcurrentScrapingRefreshResponse(BaseModel):

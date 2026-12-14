@@ -93,6 +93,7 @@ class ProductModel(Base):
             name="ck_producto_contenido_neto_positivo",
         ),
         Index("ix_producto_nombre_normalizado", "nombre_normalizado"),
+        Index("ix_producto_unidad_contenido_activo", "unidad_medida", "contenido_neto", "activo"),
         Index("ix_producto_categoria_id", "categoria_id"),
         Index("ix_producto_marca_id", "marca_id"),
         Index("ix_producto_activo", "activo"),

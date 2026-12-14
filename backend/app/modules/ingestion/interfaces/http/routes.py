@@ -35,8 +35,14 @@ from app.modules.ingestion.application.use_cases import (
     UpdateScrapingScheduleUseCase,
 )
 from app.modules.ingestion.domain.entities import ScrapingSource
+from app.modules.ingestion.application.use_cases.recover_product_prices import RecoverProductPricesUseCase
 from app.modules.ingestion.domain.ports import ScraperPort
 from app.modules.ingestion.infrastructure.scrapers import create_scraper_for_source
+from app.modules.ingestion.infrastructure.scrapers.precios_claros_fallback import (
+    EmptyResultFallbackScraper,
+    PreciosClarosFallbackScraper,
+    configured_branch_targets,
+)
 from app.shared.application import UnitOfWorkPort
 from app.shared.interfaces.http import collection_response
 
@@ -50,6 +56,7 @@ from .schemas import (
     EtlLoadResultResponse,
     FailScrapingRunRequest,
     RefreshScrapingSourceRequest,
+    RecoverProductPricesRequest,
     ScheduledRefreshExecutionResponse,
     ScrapingRefreshResponse,
     ScrapingRunResponse,
@@ -62,6 +69,41 @@ from .schemas import (
 
 router = APIRouter(prefix="/ingestion", tags=["ingestion"])
 UnitOfWorkDependency = Annotated[UnitOfWorkPort, Depends(get_unit_of_work)]
+
+
+async def _precios_claros_targets_by_source(
+    uow: UnitOfWorkPort,
+    source_ids: list[UUID],
+    city_name: str,
+    branch_filter: list[UUID] | None = None,
+) -> dict[UUID, dict[str, UUID]]:
+    """Resolves verified official branches without exposing the fallback as a source."""
+    resolved: dict[UUID, dict[str, UUID]] = {}
+    async with uow as read_uow:
+        for source_id in dict.fromkeys(source_ids):
+            source = await read_uow.ingestion.get_source_by_id(source_id)
+            if source is None or not source.active:
+                continue
+            targets = configured_branch_targets(source.scraper_key, city_name)
+            if not targets:
+                continue
+            expected_by_name = {
+                target.local_branch_name.casefold(): target.official_id
+                for target in targets
+            }
+            branch_ids: dict[str, UUID] = {}
+            for branch in await read_uow.branches.list_by_supermarket(source.supermarket_id):
+                official_id = expected_by_name.get(branch.name.casefold())
+                if official_id is None or not branch.active:
+                    continue
+                if branch_filter is not None and branch.id not in branch_filter:
+                    continue
+                city = await read_uow.cities.get_by_id(branch.city_id)
+                if city is not None and city.name.casefold() == city_name.strip().casefold():
+                    branch_ids[official_id] = branch.id
+            if branch_ids:
+                resolved[source_id] = branch_ids
+    return resolved
 
 
 def _source_payload(source: ScrapingSourceDTO) -> dict:
@@ -87,6 +129,8 @@ def _run_payload(run: ScrapingRunDTO) -> dict:
         items_scraped=run.items_scraped,
         items_loaded=run.items_loaded,
         error_message=run.error_message,
+        mode=run.mode,
+        complete=run.complete,
     ).model_dump(mode="json")
 
 
@@ -96,6 +140,10 @@ def _schedule_payload(schedule) -> dict:
         scraping_source_id=schedule.scraping_source_id,
         name=schedule.name,
         queries=list(schedule.queries),
+        mode=schedule.mode,
+        page_size=schedule.page_size,
+        max_pages=schedule.max_pages,
+        max_products_per_run=schedule.max_products_per_run,
         city=schedule.city,
         interval_minutes=schedule.interval_minutes,
         retry_delay_minutes=schedule.retry_delay_minutes,
@@ -162,6 +210,8 @@ def _concurrent_refresh_payload(refresh) -> dict:
                 duration_ms=result.duration_ms,
                 load=_load_payload(result.load) if result.load else None,
                 error_message=result.error_message,
+                skipped=result.skipped,
+                skip_reason=result.skip_reason,
             )
             for result in refresh.results
         ]
@@ -258,6 +308,10 @@ async def create_scraping_schedule(
                 timeout_seconds=request.timeout_seconds,
                 next_run_at=request.next_run_at,
                 enabled=request.enabled,
+                mode=request.mode,
+                page_size=request.page_size,
+                max_pages=request.max_pages,
+                max_products_per_run=request.max_products_per_run,
             )
         )
     except ValueError as error:
@@ -284,6 +338,10 @@ async def update_scraping_schedule(
                 timeout_seconds=request.timeout_seconds,
                 next_run_at=request.next_run_at,
                 enabled=request.enabled,
+                mode=request.mode,
+                page_size=request.page_size,
+                max_pages=request.max_pages,
+                max_products_per_run=request.max_products_per_run,
             )
         )
     except ValueError as error:
@@ -318,19 +376,19 @@ async def run_scraping_schedule_now(
 ) -> dict:
     now = datetime.now(timezone.utc)
     try:
+        async with uow as check:
+            configured = await check.ingestion.get_schedule_by_id(schedule_id)
+        if configured is not None and configured.mode == "full_catalog":
+            raise ValueError("Full catalog plans run through the scheduler worker; use next_run_at to trigger an immediate run.")
         schedule = await ClaimScrapingScheduleNowUseCase(uow).execute(
             schedule_id,
             now=now,
             lease_seconds=settings.ingestion_scheduler_lease_seconds,
         )
+        from app.modules.ingestion.infrastructure.scheduler.scraping_job import create_scheduled_scraper
         execution = await RunScrapingScheduleUseCase(
             uow,
-            lambda source, plan: create_scraper_for_source(
-                source,
-                queries=list(plan.queries),
-                city=plan.city,
-                result_limit=plan.result_limit,
-            ),
+            create_scheduled_scraper,
             product_search_index=search_index,
         ).execute(schedule.id, scheduled_for=now)
     except ValueError as error:
@@ -403,12 +461,36 @@ async def refresh_scraping_sources_concurrently(
 ) -> dict:
     """Extracts several configured sources concurrently and persists each ETL result serially."""
 
+    fallback_targets = await _precios_claros_targets_by_source(
+        uow,
+        request.source_ids,
+        request.city,
+    )
+
     def create_scraper(source: ScrapingSource) -> ScraperPort:
-        return create_scraper_for_source(
-            source,
-            queries=request.queries,
+        branch_ids = fallback_targets.get(source.id)
+        if not branch_ids:
+            return create_scraper_for_source(
+                source,
+                queries=request.queries,
+                city=request.city,
+                result_limit=request.limit,
+            )
+        fallback = PreciosClarosFallbackScraper(
+            request.queries,
             city=request.city,
+            branch_ids=branch_ids,
             result_limit=request.limit,
+            timeout_seconds=min(request.timeout_seconds, 30),
+        )
+        return EmptyResultFallbackScraper(
+            lambda: create_scraper_for_source(
+                source,
+                queries=request.queries,
+                city=request.city,
+                result_limit=request.limit,
+            ),
+            fallback,
         )
 
     try:
@@ -422,6 +504,54 @@ async def refresh_scraping_sources_concurrently(
     except ValueError as error:
         _raise_ingestion_error(error)
     return _concurrent_refresh_payload(refresh)
+
+
+@router.post("/prices/recover")
+async def recover_product_prices(
+    request: RecoverProductPricesRequest,
+    uow: UnitOfWorkDependency,
+    search_index: ProductSearchIndexDependency,
+) -> dict:
+    """Repairs unpriced search results without invoking unrelated chain scrapers."""
+    async with uow as read_uow:
+        city = await read_uow.cities.get_by_id(request.city_id)
+    if city is None:
+        raise HTTPException(status_code=404, detail="City not found.")
+    targets = await _precios_claros_targets_by_source(
+        uow, request.source_ids, city.name, request.branch_ids,
+    )
+
+    def create_fallback(source, products):
+        branch_ids = targets.get(source.id)
+        if not branch_ids:
+            return None
+        return PreciosClarosFallbackScraper(
+            [item.product.normalized_name for item in products if not item.gtin],
+            city=city.name,
+            branch_ids=branch_ids,
+            result_limit=2,
+            timeout_seconds=10,
+            max_retries=2,
+            known_products=[
+                {"id": item.gtin, "nombre": item.product.normalized_name}
+                for item in products if item.gtin
+            ],
+        )
+
+    try:
+        result = await RecoverProductPricesUseCase(uow, create_fallback, search_index).execute(
+            request.product_ids, request.source_ids, request.city_id,
+            branch_ids=request.branch_ids,
+            refresh_missing=request.refresh_missing,
+        )
+    except ValueError as error:
+        _raise_ingestion_error(error)
+    return {
+        "available_product_ids": [str(item) for item in result.available_product_ids],
+        "missing_product_ids": [str(item) for item in result.missing_product_ids],
+        "attempted_product_ids": [str(item) for item in result.attempted_product_ids],
+        "refresh": _concurrent_refresh_payload(result.refresh),
+    }
 
 
 @router.post("/runs/{run_id}/succeed")

@@ -22,6 +22,10 @@ class IngestionRepositoryPort(ABC):
         """Returns one configured scraping source by identifier."""
 
     @abstractmethod
+    async def get_source_for_update(self, source_id: UUID) -> ScrapingSource | None:
+        """Locks a source until commit/rollback before checking or creating an open run."""
+
+    @abstractmethod
     async def get_source_by_supermarket_and_name(
         self,
         supermarket_id: UUID,
@@ -63,7 +67,23 @@ class IngestionRepositoryPort(ABC):
 
     @abstractmethod
     async def get_schedule_by_source_id(self, source_id: UUID) -> ScrapingSchedule | None:
-        """Returns the unique schedule assigned to one source, if configured."""
+        """Returns a schedule assigned to one source, if configured."""
+
+    @abstractmethod
+    async def list_schedules_for_source(self, source_id: UUID) -> list[ScrapingSchedule]:
+        """Returns all modes configured for a source."""
+
+    @abstractmethod
+    async def renew_schedule_lease(self, schedule_id: UUID, previous_until: datetime, new_until: datetime) -> bool:
+        """Renews an owned schedule lease without reviving an expired execution."""
+
+    async def record_catalog_page(self, run_id: UUID, source_id: UUID, branch_id: UUID, items: list[dict], observed_at: datetime) -> None:
+        """Records per-run product presence and current availability."""
+        raise NotImplementedError
+
+    async def complete_catalog_availability(self, run_id: UUID, source_id: UUID, branch_id: UUID, observed_at: datetime) -> None:
+        """Marks absent publications unavailable only after a complete run."""
+        raise NotImplementedError
 
     @abstractmethod
     async def list_schedules(self, enabled_only: bool | None = None) -> list[ScrapingSchedule]:
@@ -125,6 +145,7 @@ class IngestionRepositoryPort(ABC):
         self,
         run_id: UUID,
         statuses: set[str] | None = None,
+        ids: set[UUID] | None = None,
     ) -> list[ScrapedProduct]:
         """Lists raw products for one run, optionally filtered by processing status."""
 

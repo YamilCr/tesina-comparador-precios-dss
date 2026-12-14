@@ -19,6 +19,10 @@ class ScrapingSchedule:
     result_limit: int
     timeout_seconds: int
     next_run_at: datetime
+    mode: str = "search"
+    page_size: int = 50
+    max_pages: int = 100
+    max_products_per_run: int = 5000
     enabled: bool = True
     locked_until: datetime | None = None
     consecutive_failures: int = 0
@@ -28,7 +32,15 @@ class ScrapingSchedule:
     def __post_init__(self) -> None:
         self.name = self.name.strip()
         self.city = self.city.strip()
-        self.queries = self._normalize_queries(self.queries)
+        self.queries = self._normalize_queries(self.queries, required=self.mode == "search")
+        if self.mode not in {"search", "full_catalog"}:
+            raise ValueError("Invalid scraping schedule mode.")
+        if not 1 <= self.page_size <= 50 or not 1 <= self.max_pages <= 1000:
+            raise ValueError("Invalid catalog pagination limits.")
+        if not 1 <= self.max_products_per_run <= 100000:
+            raise ValueError("Invalid catalog product limit.")
+        if self.mode == "full_catalog" and self.interval_minutes < 360:
+            raise ValueError("Full catalog interval must be at least six hours.")
         if not self.name:
             raise ValueError("Scraping schedule name cannot be empty.")
         if not self.city:
@@ -39,15 +51,15 @@ class ScrapingSchedule:
             raise ValueError("Scraping schedule retry delay must be between 1 and 1440 minutes.")
         if not 1 <= self.result_limit <= 20:
             raise ValueError("Scraping schedule result limit must be between 1 and 20.")
-        if not 1 <= self.timeout_seconds <= 300:
-            raise ValueError("Scraping schedule timeout must be between 1 and 300 seconds.")
+        if not 1 <= self.timeout_seconds <= 7200:
+            raise ValueError("Scraping schedule timeout must be between 1 and 7200 seconds.")
         if self.consecutive_failures < 0:
             raise ValueError("Scraping schedule failure count cannot be negative.")
 
     @staticmethod
-    def _normalize_queries(queries: tuple[str, ...]) -> tuple[str, ...]:
+    def _normalize_queries(queries: tuple[str, ...], *, required: bool = True) -> tuple[str, ...]:
         normalized = tuple(dict.fromkeys(query.strip() for query in queries if query.strip()))
-        if not 1 <= len(normalized) <= 5:
+        if (required and not 1 <= len(normalized) <= 5) or (not required and normalized):
             raise ValueError("Scraping schedule requires between one and five queries.")
         return normalized
 
@@ -63,6 +75,10 @@ class ScrapingSchedule:
         timeout_seconds: int | None = None,
         next_run_at: datetime | None = None,
         enabled: bool | None = None,
+        mode: str | None = None,
+        page_size: int | None = None,
+        max_pages: int | None = None,
+        max_products_per_run: int | None = None,
     ) -> None:
         """Updates administrative values and applies all domain validation again."""
         candidate = ScrapingSchedule(
@@ -85,6 +101,10 @@ class ScrapingSchedule:
             ),
             next_run_at=self.next_run_at if next_run_at is None else next_run_at,
             enabled=self.enabled if enabled is None else enabled,
+            mode=self.mode if mode is None else mode,
+            page_size=self.page_size if page_size is None else page_size,
+            max_pages=self.max_pages if max_pages is None else max_pages,
+            max_products_per_run=(self.max_products_per_run if max_products_per_run is None else max_products_per_run),
             locked_until=self.locked_until,
             consecutive_failures=self.consecutive_failures,
             created_at=self.created_at,
@@ -99,6 +119,10 @@ class ScrapingSchedule:
         self.timeout_seconds = candidate.timeout_seconds
         self.next_run_at = candidate.next_run_at
         self.enabled = candidate.enabled
+        self.mode = candidate.mode
+        self.page_size = candidate.page_size
+        self.max_pages = candidate.max_pages
+        self.max_products_per_run = candidate.max_products_per_run
 
     def mark_succeeded(self, finished_at: datetime) -> None:
         """Schedules the regular interval after a successful refresh."""

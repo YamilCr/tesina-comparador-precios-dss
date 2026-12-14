@@ -46,6 +46,8 @@ class LoadScrapingRunUseCase:
         branch_id: UUID | None = None,
         *,
         create_missing_products: bool = True,
+        allow_running: bool = False,
+        staged_ids: set[UUID] | None = None,
     ) -> EtlLoadResultDTO:
         processed_at = datetime.now(timezone.utc)
         created_search_entries: list[ProductSearchIndexEntry] = []
@@ -53,7 +55,7 @@ class LoadScrapingRunUseCase:
             run = await uow.ingestion.get_run_by_id(run_id)
             if run is None:
                 raise ValueError("Scraping run not found.")
-            if run.status != "succeeded":
+            if run.status != "succeeded" and not (allow_running and run.status == "running"):
                 raise ValueError("Only succeeded scraping runs can be loaded.")
             source = await uow.ingestion.get_source_by_id(run.scraping_source_id)
             if source is None:
@@ -61,37 +63,48 @@ class LoadScrapingRunUseCase:
             branch_id = branch_id or source.branch_id
             if branch_id is None:
                 raise ValueError("No target branch is configured for the scraping source.")
-            branch = await uow.branches.get_by_id(branch_id)
-            if branch is None or not branch.active:
+            default_branch = await uow.branches.get_by_id(branch_id)
+            if default_branch is None or not default_branch.active:
                 raise ValueError("Branch not found or inactive.")
-            if branch.supermarket_id != source.supermarket_id:
+            if default_branch.supermarket_id != source.supermarket_id:
                 raise ValueError("Branch must belong to the scraping source supermarket.")
+            branches_by_id = {default_branch.id: default_branch}
 
-            all_staged = await uow.ingestion.list_scraped_products(run_id)
-            loaded_before = sum(product.status == "loaded" for product in all_staged)
+            all_staged = await uow.ingestion.list_scraped_products(run_id, ids=staged_ids)
+            loaded_before = run.items_loaded
             staged_products = [
                 product for product in all_staged if product.status in {"pending", "unmatched"}
             ]
-            catalog = await self._build_catalog_identity_state(uow)
+            catalog = await self._build_catalog_identity_state(uow, load_products=not allow_running)
             matcher = ProductIdentityMatcher()
             categories = {
                 category.name.casefold(): category
                 for category in await uow.product_categories.list_active()
             }
-            seen_external_codes: set[str] = set()
+            seen_external_codes: set[tuple[str, UUID]] = set()
             result = _MutableEtlResult(run_id=run_id)
 
             for staged in staged_products:
                 result.processed += 1
-                external_key = (staged.external_code or "").casefold()
-                if external_key and external_key in seen_external_codes:
+                branch = await self._target_branch(
+                    uow,
+                    staged,
+                    source_supermarket_id=source.supermarket_id,
+                    default_branch=default_branch,
+                    branches_by_id=branches_by_id,
+                )
+                external_key = (
+                    (staged.external_code or "").casefold(),
+                    branch.id,
+                )
+                if external_key[0] and external_key in seen_external_codes:
                     staged.mark_duplicate(
                         "Duplicate external code in the same scraping run.",
                         processed_at,
                     )
                     result.duplicates += 1
                     continue
-                if external_key:
+                if external_key[0]:
                     seen_external_codes.add(external_key)
 
                 issues = validate_scraped_product(staged)
@@ -116,6 +129,20 @@ class LoadScrapingRunUseCase:
                 )
                 if product_source is None:
                     gtin = _staged_gtin(staged)
+                    if allow_running:
+                        unit_measure, net_content = catalog_quantity_fields(normalized.identity.quantity)
+                        candidate_products = await uow.products.find_identity_candidates(
+                            normalized.name, staged.brand, limit=200,
+                            unit_measure=unit_measure, net_content=net_content,
+                        )
+                        if len(candidate_products) > 200:
+                            staged.mark_unmatched("Too many possible product matches; manual identity review required.", processed_at)
+                            result.unmatched += 1
+                            continue
+                        catalog.candidates = [
+                            ProductIdentityCandidate(product=item, brand_name=next((brand_name for brand_id, brand_name in catalog.brands_by_tokens.values() if item.brand_id == brand_id), None))
+                            for item in candidate_products
+                        ]
                     product, confidence, identity_error = await self._resolve_product(
                         uow=uow,
                         catalog=catalog,
@@ -228,6 +255,33 @@ class LoadScrapingRunUseCase:
         await self._upsert_created_product_vectors(created_search_entries)
         return result.to_dto()
 
+    @staticmethod
+    async def _target_branch(
+        uow,
+        staged: ScrapedProduct,
+        *,
+        source_supermarket_id: UUID,
+        default_branch,
+        branches_by_id: dict,
+    ):
+        raw_target = staged.raw_payload.get("target_branch_id")
+        if raw_target is None:
+            return default_branch
+        try:
+            target_id = UUID(str(raw_target))
+        except (TypeError, ValueError) as error:
+            raise ValueError("Scraped product target branch id is invalid.") from error
+        branch = branches_by_id.get(target_id)
+        if branch is None:
+            branch = await uow.branches.get_by_id(target_id)
+            if branch is not None:
+                branches_by_id[target_id] = branch
+        if branch is None or not branch.active:
+            raise ValueError("Scraped product target branch is missing or inactive.")
+        if branch.supermarket_id != source_supermarket_id:
+            raise ValueError("Scraped product target branch belongs to another supermarket.")
+        return branch
+
     async def _upsert_created_product_vectors(
         self,
         entries: list[ProductSearchIndexEntry],
@@ -282,9 +336,9 @@ class LoadScrapingRunUseCase:
         return match.product, match.confidence, None
 
     @staticmethod
-    async def _build_catalog_identity_state(uow: UnitOfWorkPort) -> "_CatalogIdentityState":
+    async def _build_catalog_identity_state(uow: UnitOfWorkPort, *, load_products: bool = True) -> "_CatalogIdentityState":
         products = []
-        while True:
+        while load_products:
             batch = await uow.products.list_active(limit=1000, offset=len(products))
             products.extend(batch)
             if len(batch) < 1000:

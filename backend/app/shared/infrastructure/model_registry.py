@@ -8,6 +8,8 @@ from app.modules.catalog.infrastructure.persistence import (
 )
 from app.modules.ingestion.infrastructure.persistence import (
     ProductIdentityReviewModel,
+    PublicationAvailabilityModel,
+    PublicationObservationModel,
     ScheduledRefreshExecutionModel,
     ScrapedProductModel,
     ScrapingRunModel,
@@ -31,6 +33,8 @@ __all__ = [
     "ProductModel",
     "ProductSourceModel",
     "ProductIdentityReviewModel",
+    "PublicationAvailabilityModel",
+    "PublicationObservationModel",
     "ProvinceModel",
     "ScheduledRefreshExecutionModel",
     "ScrapingRunModel",

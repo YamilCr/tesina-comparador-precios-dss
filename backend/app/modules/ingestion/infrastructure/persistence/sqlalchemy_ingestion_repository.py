@@ -1,9 +1,10 @@
 """Async SQLAlchemy adapter for ingestion administration."""
 
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.ingestion.domain.entities import (
@@ -32,6 +33,8 @@ from .mappers import (
 )
 from .sqlalchemy_models import (
     ProductIdentityReviewModel,
+    PublicationAvailabilityModel,
+    PublicationObservationModel,
     ScheduledRefreshExecutionModel,
     ScrapedProductModel,
     ScrapingRunModel,
@@ -48,6 +51,22 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
 
     async def get_source_by_id(self, source_id: UUID) -> ScrapingSource | None:
         model = await self._session.get(ScrapingSourceModel, source_id)
+        return scraping_source_model_to_entity(model) if model is not None else None
+
+    async def get_source_for_update(self, source_id: UUID) -> ScrapingSource | None:
+        if self._session.get_bind().dialect.name == "sqlite":
+            # SQLite ignores FOR UPDATE; acquire its write lock before the first read.
+            await self._session.execute(
+                update(ScrapingSourceModel)
+                .where(ScrapingSourceModel.id == source_id)
+                .values(activo=ScrapingSourceModel.activo)
+            )
+        model = await self._session.scalar(
+            select(ScrapingSourceModel)
+            .where(ScrapingSourceModel.id == source_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         return scraping_source_model_to_entity(model) if model is not None else None
 
     async def get_source_by_supermarket_and_name(
@@ -130,6 +149,8 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
             model.items_extraidos = run.items_scraped
             model.items_cargados = run.items_loaded
             model.mensaje_error = run.error_message
+            model.mode = run.mode
+            model.complete = run.complete
         await self._session.flush()
         return scraping_run_model_to_entity(model)
 
@@ -144,6 +165,55 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
             )
         )
         return scraping_schedule_model_to_entity(model) if model is not None else None
+
+    async def list_schedules_for_source(self, source_id: UUID) -> list[ScrapingSchedule]:
+        models = await self._session.scalars(
+            select(ScrapingScheduleModel).where(ScrapingScheduleModel.scraping_source_id == source_id)
+        )
+        return [scraping_schedule_model_to_entity(model) for model in models.all()]
+
+    async def renew_schedule_lease(self, schedule_id: UUID, previous_until: datetime, new_until: datetime) -> bool:
+        result = await self._session.execute(
+            update(ScrapingScheduleModel)
+            .where(ScrapingScheduleModel.id == schedule_id, ScrapingScheduleModel.locked_until == previous_until)
+            .values(locked_until=new_until)
+        )
+        return result.rowcount == 1
+
+    async def record_catalog_page(self, run_id: UUID, source_id: UUID, branch_id: UUID, items: list[dict], observed_at: datetime) -> None:
+        for item in items:
+            code = str(item.get("external_id") or "").strip()
+            if not code:
+                continue
+            available = bool(item.get("available", True))
+            self._session.add(PublicationObservationModel(
+                id=uuid4(), scraping_run_id=run_id, scraping_source_id=source_id,
+                branch_id=branch_id, external_code=code, available=available, observed_at=observed_at,
+            ))
+            current = await self._session.scalar(select(PublicationAvailabilityModel).where(
+                PublicationAvailabilityModel.scraping_source_id == source_id,
+                PublicationAvailabilityModel.branch_id == branch_id,
+                PublicationAvailabilityModel.external_code == code,
+            ))
+            if current is None:
+                self._session.add(PublicationAvailabilityModel(
+                    id=uuid4(), scraping_source_id=source_id, branch_id=branch_id,
+                    external_code=code, available=available, last_seen_run_id=run_id, observed_at=observed_at,
+                ))
+            else:
+                current.available = available
+                current.last_seen_run_id = run_id
+                current.observed_at = observed_at
+        await self._session.flush()
+
+    async def complete_catalog_availability(self, run_id: UUID, source_id: UUID, branch_id: UUID, observed_at: datetime) -> None:
+        await self._session.execute(
+            update(PublicationAvailabilityModel)
+            .where(PublicationAvailabilityModel.scraping_source_id == source_id,
+                   PublicationAvailabilityModel.branch_id == branch_id,
+                   PublicationAvailabilityModel.last_seen_run_id != run_id)
+            .values(available=False, observed_at=observed_at)
+        )
 
     async def list_schedules(
         self,
@@ -168,6 +238,10 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
             model.scraping_source_id = schedule.scraping_source_id
             model.name = schedule.name
             model.queries = list(schedule.queries)
+            model.mode = schedule.mode
+            model.page_size = schedule.page_size
+            model.max_pages = schedule.max_pages
+            model.max_products_per_run = schedule.max_products_per_run
             model.city = schedule.city
             model.interval_minutes = schedule.interval_minutes
             model.retry_delay_minutes = schedule.retry_delay_minutes
@@ -188,8 +262,9 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
         locked_until: datetime,
         limit: int,
     ) -> list[ScrapingSchedule]:
-        candidate_ids = await self._session.scalars(
-            select(ScrapingScheduleModel.id)
+        other = aliased(ScrapingScheduleModel)
+        candidates = await self._session.execute(
+            select(ScrapingScheduleModel.id, ScrapingScheduleModel.scraping_source_id)
             .where(
                 ScrapingScheduleModel.enabled.is_(True),
                 ScrapingScheduleModel.next_run_at <= now,
@@ -199,10 +274,15 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
                 ),
             )
             .order_by(ScrapingScheduleModel.next_run_at, ScrapingScheduleModel.id)
-            .limit(limit)
+            .limit(limit * 2)
         )
         claimed: list[ScrapingSchedule] = []
-        for schedule_id in candidate_ids.all():
+        claimed_sources: set[UUID] = set()
+        for schedule_id, source_id in candidates.all():
+            if len(claimed) >= limit:
+                break
+            if source_id in claimed_sources:
+                continue
             result = await self._session.execute(
                 update(ScrapingScheduleModel)
                 .where(
@@ -213,6 +293,11 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
                         ScrapingScheduleModel.locked_until.is_(None),
                         ScrapingScheduleModel.locked_until <= now,
                     ),
+                    ~select(other.id).where(
+                        other.scraping_source_id == source_id,
+                        other.id != schedule_id,
+                        other.locked_until > now,
+                    ).exists(),
                 )
                 .values(locked_until=locked_until, updated_at=now)
             )
@@ -221,6 +306,7 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
             model = await self._session.get(ScrapingScheduleModel, schedule_id)
             if model is not None:
                 claimed.append(scraping_schedule_model_to_entity(model))
+                claimed_sources.add(source_id)
         return claimed
 
     async def claim_schedule(
@@ -229,6 +315,7 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
         now: datetime,
         locked_until: datetime,
     ) -> ScrapingSchedule | None:
+        other = aliased(ScrapingScheduleModel)
         result = await self._session.execute(
             update(ScrapingScheduleModel)
             .where(
@@ -238,6 +325,11 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
                     ScrapingScheduleModel.locked_until.is_(None),
                     ScrapingScheduleModel.locked_until <= now,
                 ),
+                ~select(other.id).where(
+                    other.scraping_source_id == ScrapingScheduleModel.scraping_source_id,
+                    other.id != schedule_id,
+                    other.locked_until > now,
+                ).exists(),
             )
             .values(locked_until=locked_until, updated_at=now)
         )
@@ -322,6 +414,7 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
         self,
         run_id: UUID,
         statuses: set[str] | None = None,
+        ids: set[UUID] | None = None,
     ) -> list[ScrapedProduct]:
         """Lists staged records deterministically for ETL processing."""
         statement = (
@@ -331,6 +424,8 @@ class SQLAlchemyIngestionRepository(IngestionRepositoryPort):
         )
         if statuses is not None:
             statement = statement.where(ScrapedProductModel.estado.in_(statuses))
+        if ids is not None:
+            statement = statement.where(ScrapedProductModel.id.in_(ids))
         models = await self._session.scalars(statement)
         return [scraped_product_model_to_entity(model) for model in models.all()]
 
