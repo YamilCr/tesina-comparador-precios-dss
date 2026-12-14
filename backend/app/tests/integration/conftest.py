@@ -1,7 +1,8 @@
-"""Fixtures de integración con SQLite async y datos mínimos reales."""
+"""Fixtures de integración aisladas para SQLite o PostgreSQL de pruebas."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -10,11 +11,14 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.dependencies import get_unit_of_work
 from app.main import app
@@ -33,6 +37,7 @@ from app.modules.supermarkets.infrastructure.persistence import (
 )
 from app.shared.infrastructure.sqlalchemy_base import Base
 from app.shared.infrastructure.sqlalchemy_unit_of_work import SQLAlchemyUnitOfWork
+from app.shared.infrastructure.settings import get_settings
 
 # Importa todos los modelos para que Base.metadata tenga el esquema completo.
 import app.shared.infrastructure.model_registry as _model_registry  # noqa: F401
@@ -87,11 +92,11 @@ def seed_data() -> IntegrationSeedData:
     return IntegrationSeedData()
 
 
-async def _seed_sqlite_database(
+async def _seed_integration_database(
     session_factory: async_sessionmaker[AsyncSession],
     seed: IntegrationSeedData,
 ) -> None:
-    """Carga datos mínimos coherentes en una base SQLite temporal."""
+    """Carga datos mínimos coherentes en la base temporal de integración."""
     async with session_factory() as session:
         session.add_all(
             [
@@ -303,19 +308,83 @@ async def _seed_sqlite_database(
         await session.commit()
 
 
+def _validated_test_database_url(test_url: str, application_url: str) -> str:
+    """Fail closed before creating or deleting any PostgreSQL test schema."""
+    candidate = make_url(test_url)
+    application = make_url(application_url)
+    if candidate.drivername != "postgresql+asyncpg":
+        raise ValueError("TEST_DATABASE_URL debe usar postgresql+asyncpg.")
+    database = candidate.database or ""
+    if not database.lower().endswith(("_test", "-test")):
+        raise ValueError("TEST_DATABASE_URL debe terminar en _test o -test.")
+    if database == application.database:
+        raise ValueError("TEST_DATABASE_URL no puede apuntar a la base principal.")
+    return test_url
+
+
+async def _postgres_session_factory(test_url: str, seed: IntegrationSeedData):
+    schema = f"test_{uuid4().hex}"
+    target = make_url(test_url)
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(target.host or "localhost", target.port or 5432),
+            timeout=3,
+        )
+    except (OSError, TimeoutError) as error:
+        raise RuntimeError(
+            "PostgreSQL de pruebas no responde; inicia el servicio antes de ejecutar pytest."
+        ) from error
+    writer.close()
+    await writer.wait_closed()
+    admin_engine = create_async_engine(test_url, connect_args={"timeout": 5})
+    engine = None
+    created = False
+    try:
+        async with admin_engine.begin() as connection:
+            actual_database = await connection.scalar(text("SELECT current_database()"))
+            if actual_database != make_url(test_url).database:
+                raise ValueError("La conexión PostgreSQL no llegó a la base de pruebas esperada.")
+            await connection.execute(CreateSchema(schema))
+            created = True
+        engine = create_async_engine(
+            test_url, connect_args={"timeout": 5, "server_settings": {"search_path": schema}}
+        )
+        async with engine.begin() as connection:
+            if await connection.scalar(text("SELECT current_schema()")) != schema:
+                raise ValueError("No se pudo aislar el esquema de esta prueba.")
+            await connection.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_integration_database(session_factory, seed)
+        yield session_factory
+    finally:
+        if engine is not None:
+            await engine.dispose()
+        if created:
+            async with admin_engine.begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True))
+        await admin_engine.dispose()
+
+
 @pytest_asyncio.fixture
 async def sqlite_session_factory(
     tmp_path: Path,
     seed_data: IntegrationSeedData,
 ) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    """Crea una base SQLite temporal con el schema real y datos mínimos."""
+    """Compatibilidad con tests existentes; usa PostgreSQL si se configuró TEST_DATABASE_URL."""
+    settings = get_settings()
+    if settings.test_database_url:
+        test_url = _validated_test_database_url(settings.test_database_url, settings.database_url)
+        async for factory in _postgres_session_factory(test_url, seed_data):
+            yield factory
+        return
+
     database_path = tmp_path / "price_dss_integration.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{database_path.as_posix()}")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
 
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
-    await _seed_sqlite_database(session_factory, seed_data)
+    await _seed_integration_database(session_factory, seed_data)
 
     try:
         yield session_factory

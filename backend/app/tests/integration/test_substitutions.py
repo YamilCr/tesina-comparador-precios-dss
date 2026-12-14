@@ -11,6 +11,7 @@ from app.dependencies import get_product_search_index
 from app.main import app
 from app.modules.catalog.infrastructure.persistence import (
     BrandModel,
+    ProductCategoryModel,
     ProductModel,
     ProductSourceModel,
 )
@@ -646,7 +647,10 @@ async def test_suggestions_filter_ineligible_products(
                 seed_data.observed_at - timedelta(days=40)
             )
         if mutation == "category":
-            (await session.get(ProductModel, scenario["replacement"])).categoria_id = uuid4()
+            category_id = uuid4()
+            session.add(ProductCategoryModel(id=category_id, nombre="Otra categoría", activo=True))
+            await session.flush()
+            (await session.get(ProductModel, scenario["replacement"])).categoria_id = category_id
         if mutation == "foreign":
             (
                 await session.get(ProductSourceModel, scenario["source"])

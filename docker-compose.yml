@@ -1,4 +1,34 @@
 services:
+  migrate:
+    build: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://dss_user:dss_password@postgres:5432/price_dss
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    build: ./backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://dss_user:dss_password@postgres:5432/price_dss
+      INGESTION_SCHEDULER_ENABLED: "false"
+      VECTOR_SEARCH_ENABLED: "false"
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  scheduler-worker:
+    build: ./backend
+    command: ["python", "-m", "app.modules.ingestion.interfaces.cli.run_scheduler"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://dss_user:dss_password@postgres:5432/price_dss
+      INGESTION_SCHEDULER_ENABLED: "false"
+      VECTOR_SEARCH_ENABLED: "false"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
   postgres:
     image: postgres:16-alpine
     container_name: price-dss-postgres
