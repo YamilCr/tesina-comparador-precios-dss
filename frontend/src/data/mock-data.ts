@@ -1,3 +1,4 @@
+import { calculateRankingScore, rankCanonicalScores, validateRankingWeights } from '@/lib/rankingScore'
 import type {
   Branch,
   Category,
@@ -136,18 +137,6 @@ const currentPriceRows = (): CurrentPrice[] =>
     })),
   )
 
-const normalizeCost = (value: number, values: number[]) => {
-  const minimum = Math.min(...values)
-  const maximum = Math.max(...values)
-  return minimum === maximum ? 1 : (maximum - value) / (maximum - minimum)
-}
-
-const normalizeBenefit = (value: number, values: number[]) => {
-  const minimum = Math.min(...values)
-  const maximum = Math.max(...values)
-  return minimum === maximum ? 1 : (value - minimum) / (maximum - minimum)
-}
-
 export const mockApi: DataClient = {
   async health() {
     return { status: 'ok', service: 'dss-precios-mock' }
@@ -190,6 +179,19 @@ export const mockApi: DataClient = {
   async refreshPrices() {
     return { results: [] }
   },
+  async recoverProductPrices(request) {
+    const city = cities.find((item) => item.id === request.city_id)
+    const availableProductIds = request.product_ids.filter((id) =>
+      branches.some((branch) => branch.ciudad === city?.nombre &&
+        (!request.branch_ids || request.branch_ids.includes(branch.id)) &&
+        productPrice(branch.id, id) !== undefined))
+    return {
+      availableProductIds,
+      missingProductIds: request.product_ids.filter((id) => !availableProductIds.includes(id)),
+      attemptedProductIds: [],
+      errors: [],
+    }
+  },
   async substitutions(request) {
     if (!branches.some((b) => b.id === request.branch_id)) throw new Error('Sucursal no habilitada.')
     return {
@@ -211,6 +213,7 @@ export const mockApi: DataClient = {
     }
   },
   async ranking(request: RankingRequest): Promise<RankingResponse> {
+    validateRankingWeights(request.weights)
     const city = cities.find((candidate) => candidate.id === request.city_id) ?? cities[0]
     const selected = request.items.map((item) => ({
       product: catalog.find((product) => product.id === item.product_id),
@@ -259,29 +262,24 @@ export const mockApi: DataClient = {
       return { branch, total, distance: distanceToBranch(city, branch, request), missing, details }
     })
     const complete = evaluated.filter((c) => !c.missing.length)
-    const maxTotal = Math.max(...complete.map((candidate) => candidate.total))
+    const maxTotal = complete.length ? Math.max(...complete.map((candidate) => candidate.total)) : 0
     const totals = complete.map((candidate) => candidate.total)
     const distanceValues = complete.map((candidate) => candidate.distance)
-    const savings = complete.map((candidate) => maxTotal - candidate.total)
-    const ranking = complete
-      .map((candidate, index) => {
+    const ranking = rankCanonicalScores(complete
+      .map((candidate) => {
         const saving = maxTotal - candidate.total
-        const score =
-          request.weights.price * normalizeCost(candidate.total, totals) +
-          request.weights.distance * normalizeCost(candidate.distance, distanceValues) +
-          request.weights.saving * normalizeBenefit(saving, savings)
-        return { candidate, saving, score }
-      })
-      .sort((left, right) => right.score - left.score)
-      .map(({ candidate, saving, score }, index) => ({
+        const canonical = calculateRankingScore(candidate.total, candidate.distance, totals, distanceValues, request.weights)
+        return { candidate, saving, score: canonical.score, scoreUnits: canonical.units, branchId: candidate.branch.id }
+      }))
+      .map(({ candidate, saving, score, position }) => ({
         basket_type: candidate.details.length ? 'substituted' as const : 'original' as const,
         substitutions: candidate.details.filter((item): item is SubstitutionCandidate => 'unit_price' in item),
-        posicion: index + 1,
+        posicion: position,
         sucursal: candidate.branch,
         total: candidate.total.toFixed(2),
         distancia_km: candidate.distance.toFixed(2),
         ahorro: saving.toFixed(2),
-        puntaje: score.toFixed(4),
+        puntaje: score,
       }))
     return {
       origen: {
@@ -291,7 +289,7 @@ export const mockApi: DataClient = {
         longitud: request.origin_longitude ?? city.longitud ?? 0,
         fuente: request.origin_latitude === undefined ? 'city' : 'user',
       },
-      pesos: { precio: String(request.weights.price), distancia: String(request.weights.distance), ahorro: String(request.weights.saving) },
+      pesos: { precio: String(request.weights.price), distancia: String(request.weights.distance) },
       fecha_relevamiento: observedAt,
       ranking,
       incomplete: evaluated.filter((c) => c.missing.length)

@@ -4,22 +4,23 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.basket.interfaces.http.schemas import BasketLineRequest
 
 
 class RankingWeightsRequest(BaseModel):
-    """Pesos configurables para el ranking multicriterio."""
+    """Dos pesos explícitos; price representa el costo total de la canasta."""
 
-    price: Decimal = Decimal("0.6")
-    distance: Decimal = Decimal("0.3")
-    saving: Decimal = Decimal("0.1")
+    model_config = ConfigDict(extra="forbid")
+
+    price: Decimal = Field(ge=0, le=1, allow_inf_nan=False)
+    distance: Decimal = Field(ge=0, le=1, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_weights(self) -> "RankingWeightsRequest":
         """Valida que los pesos sean no negativos y sumen uno."""
-        weights = (self.price, self.distance, self.saving)
+        weights = (self.price, self.distance)
         if any(weight < Decimal("0") for weight in weights):
             raise ValueError("Los pesos no pueden ser negativos.")
         if sum(weights, Decimal("0")) != Decimal("1"):
@@ -55,7 +56,11 @@ class RankingRequest(BaseModel):
     origin_longitude: Decimal | None = Field(default=None, ge=-180, le=180)
     city_id: UUID | None = None
     branch_ids: list[UUID] | None = None
-    weights: RankingWeightsRequest = Field(default_factory=RankingWeightsRequest)
+    weights: RankingWeightsRequest = Field(
+        default_factory=lambda: RankingWeightsRequest(
+            price=Decimal("0.7"), distance=Decimal("0.3")
+        )
+    )
     as_of: datetime | None = None
     max_price_age_days: int = Field(default=14, ge=1, le=90)
     substitutions: list[SubstitutionRequest] = Field(default_factory=list, max_length=10000)

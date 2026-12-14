@@ -76,9 +76,8 @@ export interface BasketItem {
 }
 
 export interface RankingWeights {
-  price: number
-  distance: number
-  saving: number
+  price: number | string
+  distance: number | string
 }
 
 export interface RankingRequest {
@@ -135,7 +134,7 @@ export interface RankingQuality {
 
 export interface RankingResponse {
   origen: RankingOrigin
-  pesos: { precio: string; distancia: string; ahorro: string }
+  pesos: { precio: string; distancia: string }
   fecha_relevamiento: string | null
   ranking: RankedBranch[]
   incomplete: IncompleteBranch[]
@@ -151,10 +150,32 @@ export interface PriceFilters {
 
 export interface ScrapingSource {
   id: string
+  supermarketId: string
   nombre: string
   scraperKey: string
   branchId: string | null
   active: boolean
+}
+
+export interface ProductSearchFilters {
+  cityId?: string
+  sourceIds?: string[]
+  branchIds?: string[]
+}
+
+export interface PriceRecoveryRequest {
+  product_ids: string[]
+  source_ids: string[]
+  city_id: string
+  branch_ids?: string[]
+  refresh_missing?: boolean
+}
+
+export interface PriceRecoveryResponse {
+  availableProductIds: string[]
+  missingProductIds: string[]
+  attemptedProductIds: string[]
+  errors: string[]
 }
 
 export interface LiveRefreshRequest {
@@ -175,6 +196,8 @@ export interface LiveRefreshSourceResult {
   loaded: number
   rejected: number
   errorMessage: string | null
+  skipped: boolean
+  skipReason: string | null
 }
 
 export interface LiveRefreshResponse {
@@ -184,7 +207,7 @@ export interface LiveRefreshResponse {
 export interface DataClient {
   substitutions(request: SuggestionsRequest): Promise<SuggestionsResponse>
   health(): Promise<{ status: string; service: string }>
-  products(query?: string): Promise<Paginated<Product>>
+  products(query?: string, filters?: ProductSearchFilters): Promise<Paginated<Product>>
   categories(): Promise<{ items: Category[] }>
   cities(): Promise<{ items: City[] }>
   supermarkets(): Promise<{ items: Supermarket[] }>
@@ -192,6 +215,7 @@ export interface DataClient {
   currentPrices(filters?: PriceFilters): Promise<Paginated<CurrentPrice>>
   scrapingSources(): Promise<{ items: ScrapingSource[] }>
   refreshPrices(request: LiveRefreshRequest): Promise<LiveRefreshResponse>
+  recoverProductPrices(request: PriceRecoveryRequest): Promise<PriceRecoveryResponse>
   ranking(request: RankingRequest): Promise<RankingResponse>
 }
 

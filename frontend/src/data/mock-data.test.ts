@@ -3,11 +3,37 @@ import { describe, expect, it } from 'vitest'
 import { mockApi, mockSeed } from './mock-data'
 
 describe('mock ranking', () => {
+  it('returns only two weights while retaining monetary savings and shared first place', async () => {
+    const result = await mockApi.ranking({
+      city_id: mockSeed.cities[0].id,
+      items: [{ product_id: mockSeed.products[0].id, quantity: '1' }],
+      weights: { price: '0.5', distance: '0.5' },
+    })
+    expect(result.pesos).toEqual({ precio: '0.5', distancia: '0.5' })
+    expect(result.ranking.map((item) => item.posicion)).toEqual([1, 1, 3])
+    expect(result.ranking.slice(0, 2).map((item) => item.sucursal.id)).toEqual([
+      mockSeed.branches[0].id, mockSeed.branches[2].id,
+    ])
+    expect(result.ranking.slice(0, 2).map((item) => item.puntaje)).toEqual([
+      '0.500000000000', '0.500000000000',
+    ])
+    expect(result.ranking.slice(0, 2).map((item) => item.ahorro)).toEqual(['0.00', '100.00'])
+  })
+
+  it('rejects legacy saving weights instead of silently accepting the old contract', async () => {
+    const legacyWeights = { price: 0.6, distance: 0.3, saving: 0.1 }
+    await expect(mockApi.ranking({
+      city_id: mockSeed.cities[0].id,
+      items: [{ product_id: mockSeed.products[0].id, quantity: '1' }],
+      weights: legacyWeights,
+    })).rejects.toThrow('pesos')
+  })
+
   it('suggests explicitly and completes only the selected chain', async () => {
     const request = {
       city_id: mockSeed.cities[0].id,
       items: [{ product_id: mockSeed.substitutionProduct.id, quantity: '2' }],
-      weights: { price: 0.6, distance: 0.3, saving: 0.1 },
+      weights: { price: 0.7, distance: 0.3 },
     }
     const original = await mockApi.ranking(request)
     expect(original.incomplete).toHaveLength(1)
@@ -26,7 +52,7 @@ describe('mock ranking', () => {
     const selection = { branch_id: mockSeed.branches[0].id, original_product_id: mockSeed.substitutionProduct.id,
       replacement_product_id: mockSeed.products[0].id }
     const request = { city_id: mockSeed.cities[0].id, items: [{ product_id: selection.original_product_id, quantity: '1' }],
-      weights: { price: 0.6, distance: 0.3, saving: 0.1 }, substitutions: [selection] }
+      weights: { price: 0.7, distance: 0.3 }, substitutions: [selection] }
     await expect(mockApi.ranking(request)).rejects.toThrow('Reemplazo inválido')
     selection.replacement_product_id = mockSeed.products[1].id
     request.substitutions.push(selection)
@@ -38,7 +64,7 @@ describe('mock ranking', () => {
     const result = await mockApi.ranking({
       city_id: mockSeed.cities[0].id,
       items: [{ product_id: original, quantity: '1' }],
-      weights: { price: 0.6, distance: 0.3, saving: 0.1 },
+      weights: { price: 0.7, distance: 0.3 },
       substitutions: [{ branch_id: branch, original_product_id: original,
         replacement_product_id: mockSeed.substitutionProduct.id }],
     })
@@ -49,7 +75,7 @@ describe('mock ranking', () => {
     const result = await mockApi.ranking({
       city_id: mockSeed.cities[0].id,
       items: mockSeed.products.map((product) => ({ product_id: product.id, quantity: '1' })),
-      weights: { price: 0.6, distance: 0.3, saving: 0.1 },
+      weights: { price: 0.7, distance: 0.3 },
     })
 
     expect(result.ranking).toHaveLength(3)
@@ -61,7 +87,7 @@ describe('mock ranking', () => {
     const request = { city_id: mockSeed.cities[1].id,
       origin_latitude: mockSeed.branches[3].latitud, origin_longitude: mockSeed.branches[3].longitud,
       items: [{ product_id: mockSeed.substitutionProduct.id, quantity: '1' }],
-      weights: { price: 0.6, distance: 0.3, saving: 0.1 },
+      weights: { price: 0.7, distance: 0.3 },
       substitutions: [{ branch_id: mockSeed.branches[0].id,
         original_product_id: mockSeed.substitutionProduct.id, replacement_product_id: mockSeed.products[1].id }] }
     const result = await mockApi.ranking(request)

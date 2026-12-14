@@ -59,7 +59,6 @@ def _ranking_payload(response) -> dict:
         "weights": {
             "price": str(response.weights.price),
             "distance": str(response.weights.distance),
-            "saving": str(response.weights.saving),
         },
         "observed_at": response.observed_at.isoformat() if response.observed_at else None,
         "quality": {
@@ -85,7 +84,7 @@ def _ranking_payload(response) -> dict:
                 "total_cost": str(result.total_cost),
                 "distance_km": str(result.distance_km),
                 "saving": str(result.saving),
-                "score": str(result.score),
+                "score": format(result.score, ".12f"),
                 "missing_products_count": result.missing_products_count,
                 "basket_type": result.basket_type,
                 "has_outdated_prices": result.has_outdated_prices,
@@ -143,7 +142,6 @@ async def calculate_ranking(request: RankingRequest, uow: UnitOfWorkDependency) 
                 weights=CriteriaWeights(
                     price=request.weights.price,
                     distance=request.weights.distance,
-                    saving=request.weights.saving,
                 ),
                 as_of=request.as_of,
                 max_price_age_days=request.max_price_age_days,

@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from app.dependencies import get_product_search_index
 from app.main import app
 from app.modules.catalog.domain.ports import ProductSearchHit
+from app.modules.catalog.application.commands import ProductListQuery
+from app.modules.catalog.infrastructure.persistence import ProductModel
+from app.modules.ingestion.application.commands import CreateScrapingSourceCommand
+from app.modules.ingestion.application.use_cases import CreateScrapingSourceUseCase
+from app.shared.infrastructure import SQLAlchemyUnitOfWork
 
 from .conftest import ASGIResponse, IntegrationSeedData
 
@@ -187,8 +194,185 @@ async def test_ranking_endpoint_uses_real_sqlite_seed(
     assert payload["incomplete_count"] == 0
     assert payload["incomplete_branches"] == []
     assert payload["quality"]["eligible_price_count"] == 4
+    assert payload["weights"] == {"price": "0.7", "distance": "0.3"}
+    assert {Decimal(item["saving"]) for item in payload["ranking"]} == {Decimal("0"), Decimal("50")}
+    assert all(len(item["score"].split(".")[1]) == 12 for item in payload["ranking"])
     assert [item["position"] for item in payload["ranking"]] == [1, 2]
     assert {item["total_cost"] for item in payload["ranking"]} == {"4050.00", "4000.00"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weights,winner", [
+    ({"price": "1", "distance": "0"}, "carrefour"),
+    ({"price": "0", "distance": "1"}, "la_anonima"),
+])
+async def test_ranking_endpoint_applies_two_explicit_weights(
+    sqlite_uow_override: None, asgi_request: Callable[..., Any],
+    seed_data: IntegrationSeedData, weights: dict, winner: str,
+) -> None:
+    response = await asgi_request("POST", "/api/v1/decisions/ranking", json_body={
+        "origin_latitude": "-45.8641", "origin_longitude": "-67.4966",
+        "items": [
+            {"product_id": str(seed_data.coca_product_id), "quantity": "1"},
+            {"product_id": str(seed_data.milk_product_id), "quantity": "1"},
+        ],
+        "as_of": seed_data.observed_at.isoformat(), "weights": weights,
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert data["weights"] == weights
+    expected_id = seed_data.carrefour_id if winner == "carrefour" else seed_data.la_anonima_id
+    assert data["ranking"][0]["branch"]["supermarket_id"] == str(expected_id)
+    assert all("saving" in item for item in data["ranking"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weights", [
+    {"price": "0.6", "distance": "0.3", "saving": "0.1"},
+    {"price": "0.7"},
+    {"price": "NaN", "distance": "0.3"},
+    {"price": "0.7", "distance": "0.2"},
+])
+async def test_ranking_endpoint_rejects_invalid_weights(
+    asgi_request: Callable[..., Any], seed_data: IntegrationSeedData, weights: dict,
+) -> None:
+    response = await asgi_request("POST", "/api/v1/decisions/ranking", json_body={
+        "city_id": str(seed_data.city_id),
+        "items": [{"product_id": str(seed_data.coca_product_id), "quantity": "1"}],
+        "weights": weights,
+    })
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_catalog_search_respects_active_source_city_and_branch_filters(
+    sqlite_uow_override: None,
+    sqlite_session_factory,
+    asgi_request: Callable[..., Any],
+    seed_data: IntegrationSeedData,
+) -> None:
+    uow = SQLAlchemyUnitOfWork(sqlite_session_factory)
+    active_source = await CreateScrapingSourceUseCase(uow).execute(
+        CreateScrapingSourceCommand(
+            supermarket_id=seed_data.la_anonima_id,
+            name="Active search source",
+            base_url="https://example.test/active",
+            branch_id=seed_data.la_branch_id,
+            active=True,
+        )
+    )
+    inactive_source = await CreateScrapingSourceUseCase(uow).execute(
+        CreateScrapingSourceCommand(
+            supermarket_id=seed_data.carrefour_id,
+            name="Inactive search source",
+            base_url="https://example.test/inactive",
+            branch_id=seed_data.carrefour_branch_id,
+            active=False,
+        )
+    )
+
+    active_response = await asgi_request(
+        "GET",
+        "/api/v1/catalog/products",
+        query={
+            "q": "coca",
+            "source_ids": [str(active_source.id)],
+            "city_id": str(seed_data.city_id),
+            "branch_ids": [str(seed_data.la_branch_id)],
+        },
+    )
+    inactive_response = await asgi_request(
+        "GET",
+        "/api/v1/catalog/products",
+        query={
+            "q": "coca",
+            "source_ids": [str(inactive_source.id)],
+            "city_id": str(seed_data.city_id),
+            "branch_ids": [str(seed_data.carrefour_branch_id)],
+        },
+    )
+    initial_list_response = await asgi_request(
+        "GET",
+        "/api/v1/catalog/products",
+        query={
+            "source_ids": [str(active_source.id)],
+            "city_id": str(seed_data.city_id),
+            "branch_ids": [str(seed_data.la_branch_id)],
+        },
+    )
+
+    assert active_response.status_code == 200
+    assert [item["id"] for item in active_response.json()["items"]] == [
+        str(seed_data.coca_product_id)
+    ]
+    assert inactive_response.status_code == 200
+    assert inactive_response.json()["items"] == []
+    assert initial_list_response.status_code == 200
+    assert str(seed_data.coca_product_id) in {
+        item["id"] for item in initial_list_response.json()["items"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_filtered_catalog_paginates_matches_beyond_first_batch(
+    sqlite_uow_override: None,
+    sqlite_session_factory,
+    asgi_request: Callable[..., Any],
+    seed_data: IntegrationSeedData,
+) -> None:
+    """A filtered page must not stop at the first 500 unpriced products."""
+    async with sqlite_session_factory() as session:
+        session.add_all([
+            ProductModel(
+                id=uuid4(),
+                nombre_normalizado=f"A unpriced product {index:04d}",
+                activo=True,
+            )
+            for index in range(ProductListQuery.MAX_LIMIT + 1)
+        ])
+        await session.commit()
+
+    source = await CreateScrapingSourceUseCase(
+        SQLAlchemyUnitOfWork(sqlite_session_factory)
+    ).execute(
+        CreateScrapingSourceCommand(
+            supermarket_id=seed_data.la_anonima_id,
+            name="Paginated search source",
+            base_url="https://example.test/paginated",
+            branch_id=seed_data.la_branch_id,
+            active=True,
+        )
+    )
+    filters = {
+        "source_ids": [str(source.id)],
+        "city_id": str(seed_data.city_id),
+        "branch_ids": [str(seed_data.la_branch_id)],
+        "category_id": str(seed_data.category_id),
+        "page_size": 1,
+    }
+    for page, expected_ids in (
+        (1, [str(seed_data.coca_product_id)]),
+        (2, [str(seed_data.milk_product_id)]),
+        (3, []),
+    ):
+        response = await asgi_request(
+            "GET", "/api/v1/catalog/products", query={**filters, "page": page}
+        )
+        assert response.status_code == 200
+        assert [item["id"] for item in response.json()["items"]] == expected_ids
+
+    wrong_city = await asgi_request(
+        "GET", "/api/v1/catalog/products", query={**filters, "city_id": str(uuid4())}
+    )
+    assert wrong_city.status_code == 200
+    assert wrong_city.json()["items"] == []
+
+    wrong_branch = await asgi_request(
+        "GET", "/api/v1/catalog/products",
+        query={**filters, "branch_ids": [str(seed_data.carrefour_branch_id)]},
+    )
+    assert wrong_branch.status_code == 200
+    assert wrong_branch.json()["items"] == []
 
 
 class _FakeSearchIndex:

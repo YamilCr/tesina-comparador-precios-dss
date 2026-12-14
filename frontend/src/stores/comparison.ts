@@ -1,49 +1,70 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 
+import { complementaryPercentage } from '@/lib/rankingScore'
 import type { BasketItem, Product } from '@/types'
 
-interface PersistedComparison {
-  cityId: string
-  items: Array<{ product: Product; quantity: number }>
-  priceWeight: number
-  distanceWeight: number
-}
-
 const storageKey = 'dss-precios-comparison'
+const validWeight = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+const record = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
 
-const loadPersistedState = (): PersistedComparison | null => {
+const loadPersistedState = (): Record<string, unknown> => {
   try {
     const raw = localStorage.getItem(storageKey)
-    return raw ? (JSON.parse(raw) as PersistedComparison) : null
+    const parsed: unknown = raw ? JSON.parse(raw) : null
+    return record(parsed) ? parsed : {}
   } catch {
-    return null
+    return {}
   }
+}
+
+const loadWeight = (persisted: Record<string, unknown>): number => {
+  if (persisted.version === 2) return validWeight(persisted.priceWeight) ? persisted.priceWeight : 70
+  if (persisted.version === undefined && validWeight(persisted.priceWeight) &&
+    validWeight(persisted.distanceWeight) && persisted.priceWeight + persisted.distanceWeight <= 100) {
+    return complementaryPercentage(persisted.distanceWeight)
+  }
+  return 70
+}
+
+const loadItems = (value: unknown): BasketItem[] => {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is BasketItem => record(item) && record(item.product) &&
+    typeof item.product.id === 'string' && item.product.id.length > 0 &&
+    typeof item.product.nombre === 'string' && typeof item.quantity === 'number' &&
+    Number.isFinite(item.quantity) && item.quantity > 0)
 }
 
 export const useComparisonStore = defineStore('comparison', () => {
   const persisted = loadPersistedState()
-  const cityId = ref(persisted?.cityId ?? '')
-  const items = ref<BasketItem[]>(persisted?.items ?? [])
-  const priceWeight = ref(persisted?.priceWeight ?? 60)
-  const distanceWeight = ref(persisted?.distanceWeight ?? 30)
-  const savingWeight = computed(() => Math.max(0, 100 - priceWeight.value - distanceWeight.value))
-  const hasValidWeights = computed(() => priceWeight.value + distanceWeight.value <= 100)
+  const cityId = ref(typeof persisted.cityId === 'string' ? persisted.cityId : '')
+  const items = ref<BasketItem[]>(loadItems(persisted.items))
+  const priceWeight = ref(loadWeight(persisted))
+  const distanceWeight = computed({
+    get: () => validWeight(priceWeight.value) ? complementaryPercentage(priceWeight.value) : Number.NaN,
+    set: (value: number) => {
+      if (validWeight(value)) priceWeight.value = complementaryPercentage(value)
+    },
+  })
+  const hasValidWeights = computed(() => validWeight(priceWeight.value))
   const totalProducts = computed(() => items.value.length)
 
   const persist = () => {
-    localStorage.setItem(
-      storageKey,
-      JSON.stringify({
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({
+        version: 2,
         cityId: cityId.value,
         items: items.value,
-        priceWeight: priceWeight.value,
-        distanceWeight: distanceWeight.value,
-      }),
-    )
+        priceWeight: validWeight(priceWeight.value) ? priceWeight.value : 70,
+      }))
+    } catch {
+      // Storage may be disabled or full; comparison remains usable in memory.
+    }
   }
 
-  watch([cityId, items, priceWeight, distanceWeight], persist, { deep: true })
+  watch([cityId, items, priceWeight], persist, { deep: true, immediate: true })
 
   const addProduct = (product: Product) => {
     const existing = items.value.find((item) => item.product.id === product.id)
@@ -66,8 +87,7 @@ export const useComparisonStore = defineStore('comparison', () => {
 
   const reset = () => {
     items.value = []
-    priceWeight.value = 60
-    distanceWeight.value = 30
+    priceWeight.value = 70
   }
 
   return {
@@ -75,7 +95,6 @@ export const useComparisonStore = defineStore('comparison', () => {
     items,
     priceWeight,
     distanceWeight,
-    savingWeight,
     hasValidWeights,
     totalProducts,
     addProduct,

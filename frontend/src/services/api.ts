@@ -6,7 +6,10 @@ import type {
   DataClient,
   Paginated,
   PriceFilters,
+  PriceRecoveryRequest,
+  PriceRecoveryResponse,
   Product,
+  ProductSearchFilters,
   LiveRefreshRequest,
   LiveRefreshResponse,
   RankingRequest,
@@ -106,6 +109,7 @@ interface BackendPrice {
 
 interface BackendScrapingSource {
   id: string
+  supermarket_id: string
   name: string
   scraper_key: string
   branch_id: string | null
@@ -118,6 +122,8 @@ interface BackendLiveRefreshResponse {
     source_name: string
     duration_ms: number
     error_message: string | null
+    skipped?: boolean
+    skip_reason?: string | null
     run: {
       status: string
       items_scraped: number
@@ -141,7 +147,7 @@ interface BackendRankingBranch {
 }
 
 interface BackendRankingResponse {
-  weights: { price: string; distance: string; saving: string }
+  weights: { price: string; distance: string }
   observed_at: string | null
   quality: {
     evaluated_at: string
@@ -197,9 +203,12 @@ const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
   return response.json() as Promise<T>
 }
 
-const queryString = (values: Record<string, string | undefined>) => {
+const queryString = (values: Record<string, string | string[] | undefined>) => {
   const query = new URLSearchParams()
-  Object.entries(values).forEach(([key, value]) => value && query.set(key, value))
+  Object.entries(values).forEach(([key, value]) => {
+    if (Array.isArray(value)) value.forEach((item) => item && query.append(key, item))
+    else if (value) query.set(key, value)
+  })
   const serialized = query.toString()
   return serialized ? `?${serialized}` : ''
 }
@@ -279,9 +288,14 @@ const mapRankingBranch = (branch: BackendRankingBranch, cities: City[] = []): Br
   }
 }
 
-const fetchCatalogProducts = async (query = '') => {
+const fetchCatalogProducts = async (query = '', filters: ProductSearchFilters = {}) => {
   const payload = await request<BackendPaginated<BackendProduct>>(
-    `/api/v1/catalog/products${queryString({ q: query })}`,
+    `/api/v1/catalog/products${queryString({
+      q: query,
+      city_id: filters.cityId,
+      source_ids: filters.sourceIds,
+      branch_ids: filters.branchIds,
+    })}`,
   )
   return toPagination({ ...payload, items: payload.items.map(mapProduct) })
 }
@@ -373,6 +387,7 @@ const fetchScrapingSources = async (): Promise<{ items: ScrapingSource[] }> => {
   return {
     items: payload.items.map((source) => ({
       id: source.id,
+      supermarketId: source.supermarket_id,
       nombre: source.name,
       scraperKey: source.scraper_key,
       branchId: source.branch_id,
@@ -399,6 +414,8 @@ const refreshPrices = async (refreshRequest: LiveRefreshRequest): Promise<LiveRe
       loaded: result.load?.loaded ?? 0,
       rejected: result.load?.rejected ?? 0,
       errorMessage: result.error_message,
+      skipped: result.skipped ?? false,
+      skipReason: result.skip_reason ?? null,
     })),
   }
 }
@@ -426,7 +443,6 @@ const fetchRanking = async (rankingRequest: RankingRequest): Promise<RankingResp
     pesos: {
       precio: payload.weights.price,
       distancia: payload.weights.distance,
-      ahorro: payload.weights.saving,
     },
     fecha_relevamiento: payload.observed_at,
     calidad: {
@@ -463,6 +479,20 @@ const fetchRanking = async (rankingRequest: RankingRequest): Promise<RankingResp
 }
 
 const liveApi: DataClient = {
+  recoverProductPrices: async (payload: PriceRecoveryRequest): Promise<PriceRecoveryResponse> => {
+    const result = await request<{
+      available_product_ids: string[]
+      missing_product_ids: string[]
+      attempted_product_ids: string[]
+      refresh: BackendLiveRefreshResponse
+    }>('/api/v1/ingestion/prices/recover', { method: 'POST', body: JSON.stringify(payload) })
+    return {
+      availableProductIds: result.available_product_ids,
+      missingProductIds: result.missing_product_ids,
+      attemptedProductIds: result.attempted_product_ids,
+      errors: result.refresh.results.flatMap((item) => item.error_message ? [item.error_message] : []),
+    }
+  },
   substitutions: (payload) => request<SuggestionsResponse>('/api/v1/decisions/substitutions', {
     method: 'POST', body: JSON.stringify(payload),
   }),

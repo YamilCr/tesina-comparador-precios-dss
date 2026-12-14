@@ -16,7 +16,6 @@ from app.experiments import (
     collect_chain_coverage,
     write_csv,
 )
-from app.shared.infrastructure import async_session_factory
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -48,13 +47,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--ranking-scenario",
         type=Path,
-        default=Path("experiments/ranking_sensitivity_scenario.csv"),
+        default=Path("experiments/ranking_sensitivity_chains.csv"),
     )
     parser.add_argument("--weight-step", type=Decimal, default=Decimal("0.05"))
     parser.add_argument(
+        "--sensitivity-only",
+        action="store_true",
+        help="Generate cost/distance sensitivity evidence without a database or benchmark.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("reports") / f"experimental_validation_{timestamp}",
+        default=Path("reports") / f"experimental_validation_wsm_v2_{timestamp}",
     )
     return parser.parse_args()
 
@@ -79,10 +83,11 @@ def _latest_benchmark() -> Path:
     return aggregate[0]
 
 
-async def main() -> None:
-    args = parse_args()
+async def _run_bundle(args: argparse.Namespace) -> None:
+    from app.shared.infrastructure import async_session_factory
+
     output_dir = _resolve(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=False)
     benchmark_path = (
         _resolve(args.benchmark_csv) if args.benchmark_csv else _latest_benchmark()
     )
@@ -184,24 +189,9 @@ def _markdown_report(summary: dict, coverage_rows: list[dict], winner_rows: list
             f"- Accuracy: {matching['accuracy']:.4f}.",
             f"- Abstencion: {matching['abstention_rate_pct']:.3f}%.",
             "",
-            "## Sensibilidad de pesos",
-            "",
-            f"- Escenarios del simplex: {sensitivity['scenarios']}.",
-            f"- Ganador base: {sensitivity['baseline_winner']}.",
-            f"- Robustez top-1: {sensitivity['baseline_winner_robustness_pct']:.3f}%.",
-            f"- Ganadores distintos: {sensitivity['distinct_winners']}.",
-            f"- Spearman medio contra baseline: "
-            f"{sensitivity['mean_spearman_vs_baseline']:.4f}.",
-            "",
-            "| Ganador | Escenarios | Participacion |",
-            "|---|---:|---:|",
         ]
     )
-    for row in winner_rows:
-        lines.append(
-            f"| {row['winner']} | {row['scenarios_won']} | "
-            f"{row['scenario_share_pct']:.3f}% |"
-        )
+    lines.extend(_sensitivity_lines(sensitivity, winner_rows))
     lines.extend(
         [
             "",
@@ -212,5 +202,80 @@ def _markdown_report(summary: dict, coverage_rows: list[dict], winner_rows: list
     return "\n".join(lines)
 
 
+def _sensitivity_lines(sensitivity: dict, winner_rows: list[dict]) -> list[str]:
+    mean_spearman = sensitivity["mean_spearman_vs_baseline"]
+    mean_text = f"{mean_spearman:.4f}" if mean_spearman is not None else "indefinido"
+    lines = [
+        "## Sensibilidad de costo y distancia",
+        "",
+        f"- Modelo: `{sensitivity['model_version']}`.",
+        f"- Alternativas por cadena: {sensitivity['alternatives']}.",
+        f"- Pares complementarios: {sensitivity['scenarios']}.",
+        f"- Paso: {sensitivity['weight_step']}.",
+        f"- Pesos base (costo/distancia): {' / '.join(sensitivity['baseline_weights'])}.",
+        f"- Conjunto ganador base: {'; '.join(sensitivity['baseline_winners'])}.",
+        f"- Robustez del conjunto top-1: "
+        f"{sensitivity['baseline_winner_robustness_pct']:.3f}%.",
+        f"- Escenarios con empate en primer puesto: {sensitivity['tied_scenarios']}.",
+        f"- Ganadores distintos: {sensitivity['distinct_winners']}.",
+        f"- Spearman medio contra baseline: {mean_text}.",
+        f"- Correlaciones validas: {sensitivity['spearman_valid_scenarios']}; "
+        f"indefinidas: {sensitivity['spearman_undefined_scenarios']}.",
+        "",
+        "| Ganador | Credito de escenarios | Participacion |",
+        "|---|---:|---:|",
+    ]
+    for row in winner_rows:
+        lines.append(
+            f"| {row['winner']} | {row['scenarios_won']} | "
+            f"{row['scenario_share_pct']:.3f}% |"
+        )
+    lines.extend(
+        [
+            "",
+            "Los empates distribuyen un credito de 1/k a cada ganador. La robustez exige "
+            "igualdad de conjuntos ganadores; Spearman usa rangos promedio y omite "
+            "correlaciones indefinidas de la media.",
+            "",
+            "Escenario controlado: no representa precios actuales ni preferencias de usuarios. "
+            "Los pesos base preservan la politica efectiva anterior, sin validacion poblacional.",
+            "",
+            "El escenario anterior tenia cuatro sucursales y 231 tripletas redundantes. "
+            "La version actual usa tres cadenas y pares unicos; tambien cambian los extremos "
+            "de normalizacion. Las cifras historicas no deben compararse como si solo "
+            "hubiera cambiado la ponderacion.",
+            "",
+        ]
+    )
+    return lines
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.sensitivity_only:
+        asyncio.run(_run_bundle(args))
+        return
+
+    details, winners, sensitivity = analyze_weight_sensitivity(
+        _resolve(args.ranking_scenario), step=args.weight_step,
+    )
+    output_dir = _resolve(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=False)
+    write_csv(output_dir / "weight_sensitivity.csv", details)
+    write_csv(output_dir / "weight_winner_summary.csv", winners)
+    summary = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "mode": "sensitivity-only",
+        "weight_sensitivity": sensitivity,
+        "inputs": {"ranking_scenario": str(_resolve(args.ranking_scenario))},
+    }
+    (output_dir / "validation_summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+    lines = ["# Validacion del modelo WSM de dos criterios", "", *_sensitivity_lines(sensitivity, winners)]
+    (output_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    print(f"Sensitivity evidence written to: {output_dir}")
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

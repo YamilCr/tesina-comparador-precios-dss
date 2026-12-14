@@ -1,0 +1,42 @@
+[
+  {
+    "name": "thesis_example",
+    "costs": ["50000", "55000", "60000"],
+    "distances": ["3", "1", "2"],
+    "weights": { "price": "0.7", "distance": "0.3" },
+    "scores": ["0.700000000000", "0.650000000000", "0.150000000000"],
+    "positions": [1, 2, 3]
+  },
+  {
+    "name": "repeating_fraction",
+    "costs": ["0", "1", "3"],
+    "distances": ["0", "2", "3"],
+    "weights": { "price": "0.7", "distance": "0.3" },
+    "scores": ["1.000000000000", "0.566666666667", "0.000000000000"],
+    "positions": [1, 2, 3]
+  },
+  {
+    "name": "equal_criteria",
+    "costs": ["100", "100", "100"],
+    "distances": ["2", "2", "2"],
+    "weights": { "price": "0.7", "distance": "0.3" },
+    "scores": ["1.000000000000", "1.000000000000", "1.000000000000"],
+    "positions": [1, 1, 1]
+  },
+  {
+    "name": "half_up_boundary",
+    "costs": ["0", "0.9999999999995", "1"],
+    "distances": ["1", "1", "1"],
+    "weights": { "price": "1", "distance": "0" },
+    "scores": ["1.000000000000", "0.000000000001", "0.000000000000"],
+    "positions": [1, 2, 3]
+  },
+  {
+    "name": "canonical_tie",
+    "costs": ["0", "0.0000000000004", "1"],
+    "distances": ["1", "1", "1"],
+    "weights": { "price": "1", "distance": "0" },
+    "scores": ["1.000000000000", "1.000000000000", "0.000000000000"],
+    "positions": [1, 1, 3]
+  }
+]

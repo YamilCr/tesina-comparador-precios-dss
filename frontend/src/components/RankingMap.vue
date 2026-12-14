@@ -2,6 +2,7 @@
 import L from 'leaflet'
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import { recommendationLabel } from '@/lib/rankingScore'
 import type { IncompleteBranch, RankedBranch, RankingOrigin } from '@/types'
 
 const props = defineProps<{
@@ -55,7 +56,7 @@ const renderMarkers = async () => {
       .bindTooltip(
         tooltip(
           `${result.posicion}. ${result.sucursal.supermercado}`,
-          `Sucursal más cercana: ${result.sucursal.nombre} · ${result.distancia_km} km`,
+          `${recommendationLabel(props.ranking, result.posicion) ? `${recommendationLabel(props.ranking, result.posicion)} · ` : ''}Sucursal más cercana: ${result.sucursal.nombre} · ${result.distancia_km} km`,
         ),
         { direction: 'top' },
       )

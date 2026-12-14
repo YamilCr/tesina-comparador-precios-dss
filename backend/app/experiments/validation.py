@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from statistics import fmean, median, stdev
 from uuid import NAMESPACE_URL, uuid5
@@ -407,18 +409,27 @@ def analyze_weight_sensitivity(
     scenario_path: Path,
     *,
     step: Decimal = Decimal("0.05"),
-    baseline: tuple[Decimal, Decimal, Decimal] = (
-        Decimal("0.60"),
+    baseline: tuple[Decimal, Decimal] = (
+        Decimal("0.70"),
         Decimal("0.30"),
-        Decimal("0.10"),
     ),
 ) -> tuple[list[dict], list[dict], dict]:
-    """Sweeps the full weight simplex and measures top-rank and order stability."""
+    """Sweeps complementary cost/distance weights, retaining tied winners."""
+    if not step.is_finite() or not Decimal("0") < step <= Decimal("1"):
+        raise ValueError("Weight step must be finite and between zero and one.")
     units = int(Decimal("1") / step)
-    if step <= 0 or step * units != Decimal("1"):
+    if step * units != Decimal("1"):
         raise ValueError("Weight step must divide one exactly.")
+    if len(baseline) != 2:
+        raise ValueError("Baseline must contain cost and distance weights only.")
     with scenario_path.open(encoding="utf-8-sig", newline="") as source:
         rows = list(csv.DictReader(source))
+    if not rows:
+        raise ValueError("Ranking scenario CSV has no alternatives.")
+    chains = [row["supermarket_name"].strip().casefold() for row in rows]
+    if len(chains) != len(set(chains)):
+        raise ValueError("Ranking scenario must contain one representative per supermarket chain.")
+    maximum_cost = max(Decimal(row["total_cost"]) for row in rows)
     alternatives = [
         Alternative(
             branch_id=uuid5(NAMESPACE_URL, row["alternative_key"]),
@@ -426,7 +437,7 @@ def analyze_weight_sensitivity(
             branch_name=row["branch_name"],
             total_cost=Decimal(row["total_cost"]),
             distance_km=Decimal(row["distance_km"]),
-            saving=Decimal(row["saving"]),
+            saving=maximum_cost - Decimal(row["total_cost"]),
         )
         for row in rows
     ]
@@ -438,77 +449,127 @@ def analyze_weight_sensitivity(
     baseline_weights = CriteriaWeights(
         price=baseline[0],
         distance=baseline[1],
-        saving=baseline[2],
     )
     baseline_ranking = model.rank(alternatives, baseline_weights)
     baseline_positions = {
         result.branch_id: result.position for result in baseline_ranking
     }
-    baseline_winner = labels[baseline_ranking[0].branch_id]
+    baseline_winners = {
+        labels[result.branch_id]
+        for result in baseline_ranking
+        if result.position == 1
+    }
 
     details = []
-    winner_counts: Counter[str] = Counter()
+    winner_counts: dict[str, Fraction] = defaultdict(Fraction)
     correlations = []
+    same_winner_sets = 0
+    tied_scenarios = 0
     for price_units in range(units + 1):
-        for distance_units in range(units - price_units + 1):
-            saving_units = units - price_units - distance_units
-            weights = CriteriaWeights(
-                price=step * price_units,
-                distance=step * distance_units,
-                saving=step * saving_units,
-            )
-            ranking = model.rank(alternatives, weights)
-            winner = labels[ranking[0].branch_id]
-            winner_counts[winner] += 1
-            correlation = _spearman(
-                baseline_positions,
-                {result.branch_id: result.position for result in ranking},
-            )
+        weights = CriteriaWeights(
+            price=step * price_units,
+            distance=Decimal("1") - step * price_units,
+        )
+        ranking = model.rank(alternatives, weights)
+        winners = {labels[result.branch_id] for result in ranking if result.position == 1}
+        credit = Fraction(1, len(winners))
+        for winner in winners:
+            winner_counts[winner] += credit
+        same_as_baseline = winners == baseline_winners
+        same_winner_sets += same_as_baseline
+        tied_scenarios += len(winners) > 1
+        correlation = _spearman(
+            baseline_positions,
+            {result.branch_id: result.position for result in ranking},
+        )
+        if correlation is not None:
             correlations.append(correlation)
-            details.append(
-                {
-                    "price_weight": str(weights.price),
-                    "distance_weight": str(weights.distance),
-                    "saving_weight": str(weights.saving),
-                    "winner": winner,
-                    "winner_score": str(ranking[0].score.quantize(Decimal("0.000001"))),
-                    "same_as_baseline": winner == baseline_winner,
-                    "spearman_vs_baseline": round(correlation, 6),
-                    "ranking": ";".join(
-                        f"{result.position}:{labels[result.branch_id]}" for result in ranking
-                    ),
-                }
-            )
+        details.append(
+            {
+                "price_weight": str(weights.price),
+                "distance_weight": str(weights.distance),
+                "winners": json.dumps(sorted(winners), ensure_ascii=False),
+                "winner_count": len(winners),
+                "winner_score": str(ranking[0].score),
+                "same_as_baseline": same_as_baseline,
+                "spearman_vs_baseline": (
+                    round(correlation, 6) if correlation is not None else None
+                ),
+                "ranking": json.dumps(
+                    [
+                        {
+                            "position": result.position,
+                            "alternative": labels[result.branch_id],
+                            "score": str(result.score),
+                        }
+                        for result in ranking
+                    ],
+                    ensure_ascii=False,
+                ),
+            }
+        )
     winner_rows = [
         {
             "winner": winner,
-            "scenarios_won": count,
-            "scenario_share_pct": _safe_rate(count, len(details)),
+            "scenarios_won": float(count),
+            "scenario_share_pct": _safe_rate(float(count), len(details)),
         }
-        for winner, count in winner_counts.most_common()
+        for winner, count in sorted(winner_counts.items(), key=lambda item: (-item[1], item[0]))
     ]
-    same_winner = winner_counts[baseline_winner]
     summary = {
+        "model_version": "wsm-cost-distance-v2",
+        "scenario_unit": "supermarket_chain",
+        "winner_credit_policy": "equal_split",
+        "robustness_policy": "exact_top_set",
         "scenarios": len(details),
         "alternatives": len(alternatives),
         "weight_step": str(step),
         "baseline_weights": [str(value) for value in baseline],
-        "baseline_winner": baseline_winner,
-        "baseline_winner_robustness_pct": _safe_rate(same_winner, len(details)),
+        "baseline_winners": sorted(baseline_winners),
+        "baseline_winner_robustness_pct": _safe_rate(same_winner_sets, len(details)),
         "distinct_winners": len(winner_counts),
-        "mean_spearman_vs_baseline": round(fmean(correlations), 4),
-        "minimum_spearman_vs_baseline": round(min(correlations), 4),
+        "tied_scenarios": tied_scenarios,
+        "spearman_valid_scenarios": len(correlations),
+        "spearman_undefined_scenarios": len(details) - len(correlations),
+        "mean_spearman_vs_baseline": (
+            round(fmean(correlations), 4) if correlations else None
+        ),
+        "minimum_spearman_vs_baseline": (
+            round(min(correlations), 4) if correlations else None
+        ),
     }
     return details, winner_rows, summary
 
 
-def _spearman(first: dict, second: dict) -> float:
+def _spearman(first: dict, second: dict) -> float | None:
+    """Pearson correlation of average ranks, including shared competition positions."""
+    if first.keys() != second.keys():
+        raise ValueError("Rankings must contain the same alternatives.")
     keys = list(first)
     count = len(keys)
     if count < 2:
-        return 1.0
-    squared_distance = sum((first[key] - second[key]) ** 2 for key in keys)
-    return 1 - ((6 * squared_distance) / (count * (count**2 - 1)))
+        return None
+
+    def average_ranks(positions: dict) -> dict:
+        groups = defaultdict(list)
+        for key, position in positions.items():
+            groups[position].append(key)
+        result, offset = {}, 0
+        for position in sorted(groups):
+            group = groups[position]
+            average = offset + (len(group) + 1) / 2
+            result.update(dict.fromkeys(group, average))
+            offset += len(group)
+        return result
+
+    left, right = average_ranks(first), average_ranks(second)
+    left_mean, right_mean = fmean(left.values()), fmean(right.values())
+    covariance = sum((left[key] - left_mean) * (right[key] - right_mean) for key in keys)
+    left_variance = sum((left[key] - left_mean) ** 2 for key in keys)
+    right_variance = sum((right[key] - right_mean) ** 2 for key in keys)
+    if not left_variance or not right_variance:
+        return None
+    return max(-1.0, min(1.0, covariance / math.sqrt(left_variance * right_variance)))
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
